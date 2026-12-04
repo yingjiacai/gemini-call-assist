@@ -1,0 +1,17 @@
+# Dependencies & build output
+node_modules/
+dist/
+tools/**/bin/
+tools/**/obj/
+
+# Personal runtime data, local DB, configs & call logs (NEVER commit)
+runtime/
+call_logs/
+config.json
+.env
+.env.*
+
+# Logs & OS files
+*.log
+Thumbs.db
+.DS_Store

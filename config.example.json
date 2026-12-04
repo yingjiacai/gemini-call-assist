@@ -1,0 +1,16 @@
+{
+  "ownerName": "机主",
+  "statusMessage": "目前正在忙，暂时无法亲自接听电话",
+  "wechatId": "example_wx_id",
+  "wechatPronunciationHint": "全部小写字母 e-x-a-m-p-l-e 下划线 w-x 下划线 i-d",
+  "maxCallDurationSeconds": 180,
+  "smtp": {
+    "enabled": false,
+    "host": "smtp.qq.com",
+    "port": 465,
+    "secure": true,
+    "user": "your_sender@qq.com",
+    "pass": "YOUR_16_CHAR_SMTP_AUTH_CODE",
+    "to": "your_inbox@outlook.com"
+  }
+}
