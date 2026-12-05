@@ -8,16 +8,22 @@
     "node": ">=24.0.0"
   },
   "scripts": {
+    "start": "node src/index.ts",
+    "dev": "node --watch src/index.ts",
     "bake:greeting": "node scripts/bake-greeting.ts",
     "poc:voice": "node scripts/poc-agy-voice.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test"
   },
   "dependencies": {
-    "node-pty": "^1.1.0"
+    "node-pty": "^1.1.0",
+    "nodemailer": "^10.6.3",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/nodemailer": "^8.0.2",
+    "@types/ws": "^8.18.2",
     "typescript": "^7.0.2"
   }
 }

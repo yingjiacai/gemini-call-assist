@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gemini-call-assist · 本机控制台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部状态与总开关 -->
+    <header class="topbar card">
+      <div class="topbar-left">
+        <div class="brand-row">
+          <span class="brand-title">📞 gemini-call-assist</span>
+          <span class="loopback-pill">🔒 127.0.0.1 纯本机闭环</span>
+        </div>
+        <div class="status-row">
+          <span id="systemStateBadge" class="badge badge-off">已关闭 OFF</span>
+          <span id="warmPoolBadge" class="sub-status">预热池：空闲</span>
+          <span id="powerGuardBadge" class="sub-status">防休眠：未启用</span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button id="armToggleBtn" class="btn btn-master-off">开启待命代接</button>
+      </div>
+    </header>
+
+    <!-- 实时通话监控 & agy 真实上下文实况透视窗 -->
+    <section class="card live-panel">
+      <div class="section-header">
+        <div>
+          <h2>📡 实时通话测试 &amp; <code>agy</code> 真实上下文透视窗</h2>
+          <p class="muted">无论后台预热还是通话进行中，下方透视窗都会一五一十展示此刻 <code>agy</code> 进程真实收到的命令、Prompt 与回复。</p>
+        </div>
+        <div class="inline-controls">
+          <input id="simCallerInput" type="text" value="王主任 (138-0013-8000)" placeholder="模拟来电显示名称/号码" />
+          <button id="simCallBtn" class="btn btn-secondary">📞 发起本机模拟来电</button>
+        </div>
+      </div>
+
+      <div id="activeCallBox" class="active-call-box hidden">
+        <div class="active-call-header">
+          <div class="caller-info">
+            <span class="pulse-dot"></span>
+            <strong id="liveCallerName">未知来电</strong>
+            <span id="liveTimer" class="timer-pill">00:00</span>
+            <span id="liveVoiceState" class="voice-state-pill">🎵 正在播放预录开场白</span>
+          </div>
+          <div class="call-actions">
+            <button id="muteCallBtn" class="btn btn-outline">🔇 切换静音 (F6)</button>
+            <button id="hangupCallBtn" class="btn btn-danger">⏹️ 挂断并归档</button>
+          </div>
+        </div>
+
+        <div class="asr-stream-box">
+          <div class="asr-label">💬 实时捕获对方语音流 (ASR)：</div>
+          <div id="asrStreamList" class="asr-list">等待对方开口说话...</div>
+        </div>
+
+        <form id="injectPromptForm" class="inject-bar">
+          <input id="injectPromptInput" type="text" placeholder="通话中临时塞一句文字指令给 AI（例如：告诉他我下午五点回电）..." />
+          <button type="submit" class="btn btn-outline">实时注入</button>
+        </form>
+      </div>
+
+      <!-- 实时上下文透视时间线 -->
+      <details id="liveInspectorDetails" class="inspector-panel" open>
+        <summary>🔍 查看当前 <code>agy</code> 实例交互事件时间线（<span id="timelineCount">0</span> 步）</summary>
+        <div id="liveTimelineContainer" class="timeline-list">
+          <div class="empty-tip-sm">当前未开启待命预热且无活跃通话。点击右上角「开启待命代接」或「发起本机模拟来电」即可实时观察 agy 每一步上下文。</div>
+        </div>
+      </details>
+
+      <!-- 真实落盘双模型原始上下文检视器 -->
+      <details id="rawDiskContextDetails" class="inspector-panel">
+        <summary>📂 查看 <code>~/.gemini/antigravity-cli</code> 真实落盘双模型原始上下文（主模型 <code>transcript_full.jsonl</code> + 语音员 <code>voice_chats.json</code>）</summary>
+        <div class="raw-ctx-toolbar">
+          <select id="rawCtxSessionSelect" style="max-width: 520px;"></select>
+          <button id="refreshRawCtxBtn" type="button" class="btn btn-outline btn-sm">🔄 刷新磁盘原始记录</button>
+        </div>
+        <div id="rawCtxViewerBox" class="raw-ctx-box">
+          <div class="empty-tip-sm">展开或点击「刷新磁盘原始记录」即可直接读取本机 <code>~/.gemini/antigravity-cli</code> 下的真实会话文件。</div>
+        </div>
+      </details>
+    </section>
+
+    <!-- 第 1 区：模型与 Gemini 语音模版选择 -->
+    <section class="card engine-card">
+      <div class="section-header">
+        <div>
+          <h2>🎛️ 1. 选择 Gemini 模型与语音模板</h2>
+          <p class="muted">选定的模型与语音模板会同时作用于「预录开场白」和「实时介入通话」，确保前后完全是同一个人声。</p>
+        </div>
+      </div>
+
+      <div class="engine-grid">
+        <div class="form-group">
+          <label for="modelSelect">对话与归档模型 (<code>--model</code>)</label>
+          <select id="modelSelect"></select>
+          <span class="field-hint">推荐选 <code>Low</code> 档位模型以获得最快的电话接话与归档速度。</span>
+        </div>
+
+        <div class="form-group">
+          <label for="voicePersonaSelect">Gemini 语音模板 (<code>/voice speaker</code>)</label>
+          <select id="voicePersonaSelect"></select>
+          <span class="field-hint">切换音色后，点击下方「合成录制开场白」即可试听效果；开场白倍速在剪切器中调节。</span>
+        </div>
+
+        <div class="form-group duplex-col">
+          <label>全双工随时打断</label>
+          <label class="checkbox-inline">
+            <input id="fullDuplexInput" type="checkbox" checked />
+            <span>启用 <code>/voice duplex on</code></span>
+          </label>
+          <span class="field-hint">允许对方在 AI 说话中途插嘴打断</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第 2 区：完全透明的一通电话完整上下文剧本（Step 1 -> Step 2 -> Step 3 -> Step 4） -->
+    <section class="card script-card">
+      <div class="section-header">
+        <div>
+          <h2>📜 2. 编排一通电话的 <code>agy</code> 完整上下文剧本（零隐藏 Prompt）</h2>
+          <p class="muted">系统发给 <code>agy</code> 的每一个字都在下面这几个输入框里，后端绝不暗中拼接任何隐秘前缀或后缀。</p>
+        </div>
+        <span id="greetingSyncBadge" class="badge badge-warn">检测中...</span>
+      </div>
+
+      <!-- 阶段 0：工作区 AGENTS.md（可选，甚至可直接清空） -->
+      <div class="step-block">
+        <details>
+          <summary style="cursor:pointer;font-weight:600;font-size:14px;">
+            <span class="step-num">环境规则 · 工作区 <code>AGENTS.md</code></span>
+            （点击展开查看、编辑或彻底清空）
+          </summary>
+          <div style="margin-top:10px;">
+            <div class="var-chips" style="margin-bottom:8px;">
+              <span class="muted">写入 <code>runtime/agy-workspace/AGENTS.md</code> 的完整原文（若清空则删除该文件）：</span>
+              <button id="resetAgentsMdBtn" type="button" class="btn-chip">恢复默认示例</button>
+            </div>
+            <textarea id="workspaceAgentsMdInput" rows="3" placeholder="可留空，或写全局工具限制..."></textarea>
+          </div>
+        </details>
+      </div>
+
+      <!-- 阶段 A：预播开场白 + 合成朗读时发给 Gemini 的 Prompt -->
+      <div class="step-block">
+        <div class="step-header">
+          <div>
+            <span class="step-num">阶段 A · 预录开场白（接通 0.1s 播放 <code>greeting.wav</code>）</span>
+            <strong>1) 开场白正文变量 <code>{{greetingText}}</code></strong>
+          </div>
+          <button id="resetGreetingBtn" type="button" class="btn-chip">恢复默认台词</button>
+        </div>
+        <textarea id="greetingTextInput" rows="2" placeholder="由你自由编写开场白台词..."></textarea>
+        <div class="greeting-meta-bar">
+          <span id="greetingCharHint" class="muted">0 字</span>
+          <span id="greetingBakedInfo" class="muted">尚未录制</span>
+        </div>
+
+        <div style="margin-top:12px;">
+          <div class="step-header" style="margin-bottom:6px;">
+            <strong style="font-size:13.5px;">2) 合成录制开场白时发给 Gemini 的完整 Prompt（一字不改直发 <code>agy</code>）：</strong>
+            <div class="var-chips">
+              <button type="button" class="btn-chip insert-var" data-target="bakePromptInput" data-var="{{greetingText}}">+ 插入 {{greetingText}}</button>
+              <button id="resetBakePromptBtn" type="button" class="btn-chip">恢复默认朗读指令</button>
+            </div>
+          </div>
+          <textarea id="bakePromptInput" rows="2" placeholder="你希望怎么让 Gemini 念出这段开场白，就直接写在这里..."></textarea>
+          <details class="preview-details">
+            <summary>👁️ 预览录制开场白时实际发给 <code>agy</code> 的一字不差原文</summary>
+            <pre id="renderedBakePreview" class="prompt-preview"></pre>
+          </details>
+        </div>
+
+        <div id="bakeProgressBar" class="bake-progress hidden">
+          <span class="spinner"></span>
+          <span id="bakeStageText">正在使用所选语音模板合成内录中...</span>
+        </div>
+
+        <div class="greeting-footer">
+          <div class="greeting-btns">
+            <button id="bakeGreetingBtn" class="btn btn-primary">🎙️ 用所选语音模板合成并录制开场白</button>
+            <button id="toggleTrimPanelBtn" type="button" class="btn btn-secondary">✂️ 剪切与倍速（去除开头垫话）</button>
+          </div>
+          <div class="audio-preview">
+            <span class="muted">试听当前生效开场白：</span>
+            <audio id="greetingAudioPlayer" controls preload="none"></audio>
+          </div>
+        </div>
+
+        <div id="fillerNoticeBanner" class="filler-banner hidden"></div>
+
+        <!-- 可视化无损音频剪切面板（默认定位仅保留 lines[1]） -->
+        <div id="greetingTrimmerBox" class="trimmer-box hidden">
+          <div class="trimmer-header">
+            <div>
+              <strong>✂️ 开场白无损剪切与倍速器（原始录音 <code>greeting.raw.wav</code> 恒定无损保留）</strong>
+              <span id="trimReasonText" class="field-hint" style="margin-top:2px;">点开后默认仅框选保留 <code>lines[1]</code>，你可自由调整起止秒数与输出语速，无需重新合成。</span>
+            </div>
+            <button id="closeTrimPanelBtn" type="button" class="btn-chip">收起面板 ✕</button>
+          </div>
+
+          <div id="trimUtteranceCompare" class="trim-utterance-compare"></div>
+
+          <div class="waveform-wrap">
+            <canvas id="trimWaveformCanvas" width="960" height="104"></canvas>
+            <div class="waveform-scale">
+              <span>0.00s</span>
+              <span id="waveformMidLabel">--</span>
+              <span id="waveformEndLabel">--</span>
+            </div>
+          </div>
+
+          <div class="trim-controls-row">
+            <div class="trim-inputs">
+              <label>保留起点 (秒)
+                <input id="trimStartInput" type="number" step="0.05" min="0" value="0" />
+              </label>
+              <label>保留终点 (秒)
+                <input id="trimEndInput" type="number" step="0.05" min="0.1" value="1" />
+              </label>
+              <label>输出语速 (<code>0.75~2.0</code>)
+                <input id="trimSpeedInput" type="number" step="0.05" min="0.75" max="2.0" value="1.0" />
+              </label>
+              <div class="trim-dur-stat">
+                <span class="muted">输出净长：</span>
+                <strong id="trimSelectedDur">0.00s</strong>
+              </div>
+            </div>
+
+            <div class="trim-actions">
+              <button id="previewTrimRangeBtn" type="button" class="btn btn-outline btn-sm">▶️ 试听选区与倍速</button>
+              <button id="snapLine1Btn" type="button" class="btn btn-outline btn-sm">🎯 重置为仅保留 lines[1]</button>
+              <button id="resetRawAudioBtn" type="button" class="btn btn-outline btn-sm">↺ 恢复未剪切原音</button>
+              <button id="applyTrimBtn" type="button" class="btn btn-primary btn-sm">✂️ 确认保存剪切与倍速</button>
+            </div>
+          </div>
+
+          <details id="bakeRawCtxDetails" class="preview-details" style="margin-top: 12px;">
+            <summary>📄 查看本次录制真实落盘双模型上下文（<code>transcript_full.jsonl</code> + <code>voice_chats.json</code>）</summary>
+            <div id="bakeRawCtxContent" class="raw-ctx-box" style="margin-top: 8px;"></div>
+          </details>
+        </div>
+      </div>
+
+      <!-- 阶段 B：第 1 轮给 agy 的热身交底 Prompt -->
+      <div class="step-block">
+        <div class="step-header">
+          <div>
+            <span class="step-num">阶段 B · 第 1 轮发给 agy 的文本上下文</span>
+            <strong>热身交底 Prompt（在待命期或开场白播放前发给 Gemini）</strong>
+          </div>
+          <div class="var-chips">
+            <span class="muted">点击插入变量：</span>
+            <button type="button" class="btn-chip insert-var" data-target="preCallPromptInput" data-var="{{greetingText}}">+ {{greetingText}} (开场白)</button>
+            <button type="button" class="btn-chip insert-var" data-target="preCallPromptInput" data-var="{{caller}}">+ {{caller}} (来电显示)</button>
+            <button id="resetPreCallBtn" type="button" class="btn-chip">恢复默认模板</button>
+          </div>
+        </div>
+
+        <textarea id="preCallPromptInput" rows="7" placeholder="例如：你是xx的智能电话助手，正在代替xx接听电话。现在的情况是... 你在看到这段文本的时候，对方听到的文本是{{greetingText}}。你看到后不用多说什么，回答“我知道了”就好了。下一轮对话会启用 /voice live 模式让你介入电话..."></textarea>
+
+        <div class="ack-row">
+          <div class="ack-field">
+            <label for="ackKeywordInput">期待 Gemini 第 1 轮回复的确认词：</label>
+            <input id="ackKeywordInput" type="text" value="我知道了" style="width: 160px;" />
+            <span class="field-hint" style="margin:0;">预热池看到该词出现即判定交底完成</span>
+          </div>
+        </div>
+
+        <details class="preview-details">
+          <summary>👁️ 预览变量替换后实际发给 <code>agy</code> 的一字不差原文</summary>
+          <pre id="renderedPreCallPreview" class="prompt-preview"></pre>
+        </details>
+      </div>
+
+      <!-- 阶段 C：切入 /voice live 说明 -->
+      <div class="step-block step-readonly">
+        <div class="step-header">
+          <span class="step-num">阶段 C · 电话实时介入</span>
+          <strong>自动发送 <code>/voice live</code> 切入全双工实时语音</strong>
+        </div>
+        <p class="muted" style="margin: 4px 0 0;">
+          当电话接通时，系统一边向对方播放「阶段 A」录好的 <code>greeting.wav</code>，一边向已经回复了“我知道了”的 <code>agy</code> 实例发送 <code>/voice live</code>。开场白播完瞬间，Gemini 直接以同一语音模板倾听并回应对方。
+        </p>
+      </div>
+
+      <!-- 阶段 D：挂断归档 Prompt（默认折叠可按需编辑） -->
+      <div class="step-block">
+        <details>
+          <summary style="cursor:pointer;font-weight:600;font-size:14px;">
+            <span class="step-num">阶段 D · 挂断后发送 <code>/voice stop</code> + 归档总结 Prompt</span>
+            （点击展开查看或自定义归档指令）
+          </summary>
+          <div style="margin-top:10px;">
+            <div class="var-chips" style="margin-bottom:8px;">
+              <span class="muted">可用变量：<code>{{caller}}</code> <code>{{callId}}</code> <code>{{timestamp}}</code> <code>{{greetingText}}</code> <code>{{jsonPath}}</code> <code>{{asrFallback}}</code></span>
+              <button id="resetArchiveBtn" type="button" class="btn-chip">恢复默认归档模板</button>
+            </div>
+            <textarea id="archivePromptInput" rows="9"></textarea>
+          </div>
+        </details>
+      </div>
+
+      <div class="script-save-bar">
+        <button id="saveAllScriptBtn" class="btn btn-primary btn-lg">💾 保存模型、语音模板与全部上下文剧本</button>
+      </div>
+    </section>
+
+    <!-- 第 3 区：硬件通道与 SMTP 单向邮件通知 -->
+    <div class="grid-two">
+      <section class="card">
+        <h2>🔊 3. 通话时长与声卡路由</h2>
+        <p class="muted section-desc">本机测试时保持默认扬声器即可；连手机 Phone Link 实战时再指定虚拟声卡通道。</p>
+
+        <div class="form-group">
+          <label for="maxDurationInput">单通电话最长看门狗时长（秒）</label>
+          <input id="maxDurationInput" type="number" min="20" max="600" value="180" />
+        </div>
+
+        <div class="form-group">
+          <label for="outputDeviceSelect">开场白 WAV 播放目标声卡</label>
+          <select id="outputDeviceSelect">
+            <option value="">跟随系统默认扬声器（本机直接试听测试）</option>
+          </select>
+          <span class="field-hint">Phone Link 实战时选 <code>Voicemeeter AUX Input</code>（通道 B 送给对方）。</span>
+        </div>
+
+        <div class="card-actions">
+          <button id="saveAudioBtn" class="btn btn-primary">💾 保存声卡与时长设置</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>📧 4. 单向邮件通知设置（SMTP）</h2>
+        <p class="muted section-desc">每通电话归档后自动把「摘要 + 全部对话上下文」发到你邮箱（纯出站，零入站端口）。</p>
+
+        <div class="checkbox-row">
+          <input id="smtpEnabledInput" type="checkbox" />
+          <label for="smtpEnabledInput">启用挂断后自动发送全上下文邮件</label>
+        </div>
+
+        <div class="preset-row">
+          <span class="muted">快捷预设：</span>
+          <button type="button" class="btn-chip smtp-preset" data-preset="qq">QQ 邮箱</button>
+          <button type="button" class="btn-chip smtp-preset" data-preset="163">163 邮箱</button>
+          <button type="button" class="btn-chip smtp-preset" data-preset="gmail">Gmail</button>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="smtpHostInput">SMTP 服务器</label>
+            <input id="smtpHostInput" type="text" placeholder="smtp.qq.com" />
+          </div>
+          <div class="form-group" style="max-width: 120px;">
+            <label for="smtpPortInput">端口 (SSL)</label>
+            <input id="smtpPortInput" type="number" placeholder="465" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="smtpUserInput">发件邮箱账号</label>
+          <input id="smtpUserInput" type="email" placeholder="your_account@qq.com" />
+        </div>
+
+        <div class="form-group">
+          <label for="smtpPassInput">SMTP 授权码 / 应用专用密码</label>
+          <input id="smtpPassInput" type="password" placeholder="16 位授权码（仅存本地 runtime/，不入 Git）" />
+        </div>
+
+        <div class="form-group">
+          <label for="smtpToInput">接收通知邮箱（可填你的 Outlook）</label>
+          <input id="smtpToInput" type="email" placeholder="your_inbox@outlook.com" />
+        </div>
+
+        <div class="card-actions">
+          <button id="saveSmtpBtn" class="btn btn-primary">💾 保存邮件设置</button>
+          <button id="testSmtpBtn" class="btn btn-outline">📨 发送测试邮件</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- 来电记录列表 -->
+    <section class="card">
+      <div class="section-header">
+        <div>
+          <h2>🗂️ 历史来电留言记录</h2>
+          <p class="muted">本地 SQLite 持久化保存，点击卡片可展开完整双边对话与原始流式识别留痕。</p>
+        </div>
+        <button id="refreshCallsBtn" class="btn btn-outline">刷新列表</button>
+      </div>
+      <div id="callLogsContainer" class="calls-list">
+        <div class="empty-tip">暂无来电记录</div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

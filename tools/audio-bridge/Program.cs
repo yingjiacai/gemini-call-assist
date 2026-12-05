@@ -71,6 +71,7 @@ internal static class Program
         int maxSec = 30;
         bool trim = false;
         int autoStopSilenceMs = 0;
+        double speed = 1.0;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -87,6 +88,9 @@ internal static class Program
                     break;
                 case "--auto-stop-silence-ms" when i + 1 < args.Length:
                     autoStopSilenceMs = int.Parse(args[++i]);
+                    break;
+                case "--speed" when i + 1 < args.Length:
+                    speed = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture);
                     break;
                 case "--trim":
                     trim = true;
@@ -200,9 +204,14 @@ internal static class Program
             Console.Out.Flush();
 
             bool speechStarted = false;
+            bool inBurst = false;
+            int burstIndex = 0;
             int activeSpeechSamples = 0;
+            int burstSpeechSamples = 0;
             int trailingSilentSamples = 0;
             int minSpeechSamplesToArm = (sampleRate * 120) / 1000; // 120ms of real voice arms auto-stop
+            int burstStartSamples = (sampleRate * 80) / 1000;
+            int burstIdleSamples = (sampleRate * 1250) / 1000;     // 1.25s silence marks utterance idle
             int autoStopSamplesThreshold = autoStopSilenceMs > 0 ? (sampleRate * autoStopSilenceMs) / 1000 : 0;
 
             byte[] zeroFrameBuffer = new byte[sampleRate * blockAlign];
@@ -237,9 +246,16 @@ internal static class Program
                             pcmStream.Write(zeroFrameBuffer, 0, chunk);
                             remaining -= chunk;
                         }
+                        burstSpeechSamples = 0;
                         if (speechStarted)
                         {
                             trailingSilentSamples += (int)framesToRead;
+                            if (inBurst && trailingSilentSamples >= burstIdleSamples)
+                            {
+                                inBurst = false;
+                                Console.WriteLine($"BURST_IDLE #{burstIndex}");
+                                Console.Out.Flush();
+                            }
                         }
                     }
                     else
@@ -259,6 +275,7 @@ internal static class Program
                         if (peak >= 350)
                         {
                             activeSpeechSamples += (int)framesToRead;
+                            burstSpeechSamples += (int)framesToRead;
                             trailingSilentSamples = 0;
                             if (!speechStarted && activeSpeechSamples >= minSpeechSamplesToArm)
                             {
@@ -266,10 +283,27 @@ internal static class Program
                                 Console.WriteLine("SPEECH_DETECTED");
                                 Console.Out.Flush();
                             }
+                            if (!inBurst && burstSpeechSamples >= burstStartSamples)
+                            {
+                                inBurst = true;
+                                burstIndex++;
+                                Console.WriteLine($"BURST_START #{burstIndex}");
+                                Console.Out.Flush();
+                            }
                         }
-                        else if (speechStarted)
+                        else
                         {
-                            trailingSilentSamples += (int)framesToRead;
+                            burstSpeechSamples = 0;
+                            if (speechStarted)
+                            {
+                                trailingSilentSamples += (int)framesToRead;
+                                if (inBurst && trailingSilentSamples >= burstIdleSamples)
+                                {
+                                    inBurst = false;
+                                    Console.WriteLine($"BURST_IDLE #{burstIndex}");
+                                    Console.Out.Flush();
+                                }
+                            }
                         }
                     }
 
@@ -292,7 +326,11 @@ internal static class Program
             byte[] rawPcm = pcmStream.ToArray();
             if (trim)
             {
-                rawPcm = TrimSilence16BitMono(rawPcm, sampleRate, threshold: 180, leadPadMs: 40, tailPadMs: 160);
+                rawPcm = TrimSilence16BitMono(rawPcm, sampleRate, threshold: 450, leadPadMs: 40, tailPadMs: 150);
+            }
+            if (rawPcm.Length > 0 && Math.Abs(speed - 1.0) > 0.02)
+            {
+                rawPcm = TimeStretchSola16BitMono(rawPcm, sampleRate, Math.Clamp(speed, 0.75, 2.0));
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
@@ -347,6 +385,93 @@ internal static class Program
         byte[] trimmed = new byte[sliceBytes];
         Buffer.BlockCopy(pcm, startSample * 2, trimmed, 0, sliceBytes);
         return trimmed;
+    }
+
+    // Pitch-preserving Synchronized Overlap-Add (WSOLA) time stretcher for 16-bit mono PCM
+    private static byte[] TimeStretchSola16BitMono(byte[] pcm, int sampleRate, double speed)
+    {
+        int inLen = pcm.Length / 2;
+        int winSize = (sampleRate * 30) / 1000; // 30ms window (720 samples @ 24kHz)
+        int halfWin = winSize / 2;              // 15ms synthesis hop
+        int searchMax = (sampleRate * 8) / 1000; // ±8ms pitch-period alignment search
+        if (inLen < winSize * 2)
+        {
+            return pcm;
+        }
+
+        short[] input = new short[inLen];
+        for (int i = 0; i < inLen; i++)
+        {
+            input[i] = BinaryPrimitives.ReadInt16LittleEndian(pcm.AsSpan(i * 2, 2));
+        }
+
+        int estOutLen = (int)(inLen / speed) + winSize * 2;
+        float[] outAccum = new float[estOutLen];
+        float[] weightAccum = new float[estOutLen];
+        float[] hann = new float[winSize];
+        for (int i = 0; i < winSize; i++)
+        {
+            hann[i] = 0.5f * (1.0f - MathF.Cos((2.0f * MathF.PI * i) / (winSize - 1)));
+        }
+
+        double analysisPos = 0;
+        int synthPos = 0;
+        double analysisStep = halfWin * speed;
+
+        while ((int)analysisPos + winSize + searchMax < inLen && synthPos + winSize < estOutLen)
+        {
+            int targetPos = (int)Math.Round(analysisPos);
+            int bestOffset = 0;
+
+            if (synthPos > 0)
+            {
+                double bestCorr = double.NegativeInfinity;
+                int overlapCheck = halfWin / 2;
+                int minOff = Math.Max(-targetPos, -searchMax);
+                int maxOff = Math.Min(inLen - winSize - targetPos - 1, searchMax);
+
+                for (int off = minOff; off <= maxOff; off += 2)
+                {
+                    double dot = 0;
+                    double norm = 1e-6;
+                    int candStart = targetPos + off;
+                    for (int k = 0; k < overlapCheck; k++)
+                    {
+                        float prev = outAccum[synthPos + k] / Math.Max(0.05f, weightAccum[synthPos + k]);
+                        float cand = input[candStart + k];
+                        dot += prev * cand;
+                        norm += cand * cand;
+                    }
+                    double score = dot / Math.Sqrt(norm);
+                    if (score > bestCorr)
+                    {
+                        bestCorr = score;
+                        bestOffset = off;
+                    }
+                }
+            }
+
+            int chosenStart = targetPos + bestOffset;
+            for (int i = 0; i < winSize; i++)
+            {
+                float w = hann[i];
+                outAccum[synthPos + i] += input[chosenStart + i] * w;
+                weightAccum[synthPos + i] += w;
+            }
+
+            synthPos += halfWin;
+            analysisPos += analysisStep;
+        }
+
+        int finalSamples = Math.Min(synthPos + halfWin, estOutLen);
+        byte[] outBytes = new byte[finalSamples * 2];
+        for (int i = 0; i < finalSamples; i++)
+        {
+            float val = weightAccum[i] > 1e-4f ? outAccum[i] / weightAccum[i] : 0f;
+            short clamped = (short)Math.Clamp((int)MathF.Round(val), short.MinValue, short.MaxValue);
+            BinaryPrimitives.WriteInt16LittleEndian(outBytes.AsSpan(i * 2, 2), clamped);
+        }
+        return outBytes;
     }
 
     private static void WriteWavFile(string path, byte[] pcmData, int sampleRate, short channels, short bitsPerSample)
