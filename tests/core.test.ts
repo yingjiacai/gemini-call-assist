@@ -12,7 +12,7 @@ import {
   sanitizeConfig,
 } from '../src/config/schema.ts';
 import { syncIsolatedWorkspace } from '../src/config/rulesGenerator.ts';
-import { parseLiveTelemetry, stripAnsi } from '../src/agy/ansiParser.ts';
+import { compactAsrPartials, parseLiveTelemetry, stripAnsi } from '../src/agy/ansiParser.ts';
 import {
   analyzeWavBuffer,
   computeSuggestedLine1Range,
@@ -114,6 +114,25 @@ describe('ANSI & Live Voice Telemetry Parser', () => {
   it('extracts muted state on partial cursor redraw', () => {
     const tel = parseLiveTelemetry('muted · f6 unmute');
     assert.equal(tel.voiceState, 'muted');
+  });
+
+  it('collapses incremental & scrolling TUI ASR partials into clean sentences', () => {
+    const noisy = [
+      '把这件',
+      '把这件事记',
+      '把这件事记录下来。',
+      '把这件事记录下来并转',
+      '把这件事记录下来并转达给张老师。',
+      '挺好用的，能帮着处理不少日常琐事，请问您找张老师',
+      '...能帮着处理不少日常琐事，请问您找张老师有什么事吗？我可以帮您转达。',
+      '就这样吧，我一会',
+      '就这样吧，我一会用这个手机号加微信。',
+    ];
+    const clean = compactAsrPartials(noisy);
+    assert.equal(clean.length, 3);
+    assert.equal(clean[0], '把这件事记录下来并转达给张老师。');
+    assert.match(clean[1], /我可以帮您转达/);
+    assert.equal(clean[2], '就这样吧，我一会用这个手机号加微信。');
   });
 });
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { compactAsrPartials } from '../agy/ansiParser.ts';
 
 export interface TranscriptTurn {
   speaker: 'assistant' | 'caller';
@@ -147,7 +148,7 @@ export class CallDatabase {
       transcript = [];
     }
     try {
-      rawAsrSnippets = JSON.parse(r.raw_asr_json) as string[];
+      rawAsrSnippets = compactAsrPartials(JSON.parse(r.raw_asr_json) as string[]);
     } catch {
       rawAsrSnippets = [];
     }

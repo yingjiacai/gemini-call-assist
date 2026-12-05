@@ -566,10 +566,14 @@ function renderSnapshot(snap) {
         muted: '🔇 麦克风已静音',
       };
       $('liveVoiceState').textContent = vsMap[snap.activeCall.voiceState] || snap.activeCall.voiceState;
-      $('muteCallBtn').textContent = snap.activeCall.muted ? '🔊 取消静音 (F6)' : '🔇 切换静音 (F6)';
+      $('muteCallBtn').textContent = snap.activeCall.muted ? '🔊 取消静音' : '🔇 切换静音';
 
       if (snap.activeCall.asrHistory.length > 0) {
-        $('asrStreamList').textContent = snap.activeCall.asrHistory.slice(-6).join('  →  ');
+        $('asrStreamList').style.whiteSpace = 'pre-line';
+        $('asrStreamList').textContent = snap.activeCall.asrHistory
+          .slice(-5)
+          .map((line) => `• ${line}`)
+          .join('\n');
       } else {
         $('asrStreamList').textContent = '等待对方开口说话...';
       }
@@ -705,7 +709,12 @@ function renderCallLogs(calls) {
 
       const rawAsrBlock =
         c.rawAsrSnippets && c.rawAsrSnippets.length > 0
-          ? `<div class="field-hint" style="margin-top:8px;">流式识别原始片段：${escapeHtml(c.rawAsrSnippets.join(' | '))}</div>`
+          ? `<details style="margin-top:10px;">
+              <summary class="field-hint" style="cursor:pointer;display:inline-block;user-select:none;">🔍 展开底层麦克风原始识别留痕 (${c.rawAsrSnippets.length} 条，仅供排查核对)</summary>
+              <div style="margin-top:6px;padding:8px 10px;background:#0b1120;border:1px solid #1e293b;border-radius:6px;font-size:12px;color:#94a3b8;line-height:1.6;">
+                ${c.rawAsrSnippets.map((s, idx) => `<div>${idx + 1}. ${escapeHtml(s)}</div>`).join('')}
+              </div>
+            </details>`
           : '';
 
       return `<article class="call-card">

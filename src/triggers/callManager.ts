@@ -8,7 +8,7 @@ import {
   type ContextTimelineEntry,
   type WarmStatus,
 } from '../agy/adapter.ts';
-import type { LiveVoiceState } from '../agy/ansiParser.ts';
+import { compactAsrPartials, type LiveVoiceState } from '../agy/ansiParser.ts';
 import { PowerGuard } from './powerGuard.ts';
 import { sendCallSummaryEmail } from '../notify/emailNotifier.ts';
 
@@ -245,7 +245,10 @@ export class CallManager {
         onCallerAsr: (text) => {
           if (this.activeCallSnapshot) {
             this.activeCallSnapshot.latestAsr = text;
-            this.activeCallSnapshot.asrHistory.push(text);
+            this.activeCallSnapshot.asrHistory = compactAsrPartials([
+              ...this.activeCallSnapshot.asrHistory,
+              text,
+            ]);
             this.broadcast('call_asr', { callId, text });
             this.emitStatus();
           }

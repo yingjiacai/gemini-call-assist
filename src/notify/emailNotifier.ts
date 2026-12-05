@@ -1,6 +1,7 @@
 import nodemailer from 'nodemailer';
 import type { SmtpConfig } from '../config/schema.ts';
 import type { CallRecord } from '../db/store.ts';
+import { compactAsrPartials } from '../agy/ansiParser.ts';
 
 function escapeHtml(text: string): string {
   return text
@@ -29,9 +30,10 @@ export function formatCallEmail(record: CallRecord): {
     return `${role}：${t.text}`;
   });
 
+  const cleanAsr = compactAsrPartials(record.rawAsrSnippets);
   const rawAsrText =
-    record.rawAsrSnippets.length > 0
-      ? `\n\n--- 底层实时语音流捕获留痕 (ASR Raw) ---\n${record.rawAsrSnippets.join('\n')}`
+    record.transcript.length <= 1 && cleanAsr.length > 0
+      ? `\n\n--- 底层语音识别兜底记录 ---\n${cleanAsr.join('\n')}`
       : '';
 
   const text = [
@@ -70,10 +72,10 @@ export function formatCallEmail(record: CallRecord): {
       : '<p style="color:#64748b;">（无对话内容）</p>';
 
   const rawAsrHtml =
-    record.rawAsrSnippets.length > 0
+    cleanAsr.length > 0
       ? `<details style="margin-top:16px;font-size:12px;color:#64748b;">
-          <summary style="cursor:pointer;">查看底层流式 ASR 实时识别原始片段 (${record.rawAsrSnippets.length} 条)</summary>
-          <pre style="background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;">${escapeHtml(record.rawAsrSnippets.join('\n'))}</pre>
+          <summary style="cursor:pointer;">展开底层识别留痕 (${cleanAsr.length} 句)</summary>
+          <pre style="background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;">${escapeHtml(cleanAsr.map((s, i) => `${i + 1}. ${s}`).join('\n'))}</pre>
         </details>`
       : '';
 

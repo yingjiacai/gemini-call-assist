@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as pty from 'node-pty';
-import { stripAnsi, parseLiveTelemetry, type LiveVoiceState } from './ansiParser.ts';
+import {
+  stripAnsi,
+  parseLiveTelemetry,
+  compactAsrPartials,
+  type LiveVoiceState,
+} from './ansiParser.ts';
 import { extractConversationIdFromLog } from './contextInspector.ts';
 import { ensureAudioBridgeExe, resolveAgyBinary } from './greetingBaker.ts';
 import { renderPromptTemplate, type AppConfig } from '../config/schema.ts';
@@ -416,6 +421,10 @@ export class ActiveCallSession {
       }
       if (tel.callerAsr && tel.callerAsr !== this.lastAsr) {
         this.lastAsr = tel.callerAsr;
+        // When testing on speakers (no virtual cable), ignore acoustic echo while greeting.wav is still playing
+        if (!this.cfg.virtualOutputDevice && !this.wavFinished) {
+          return;
+        }
         this.rawAsrSnippets.push(tel.callerAsr);
         events.onCallerAsr?.(tel.callerAsr);
 
@@ -483,12 +492,9 @@ export class ActiveCallSession {
     }
 
     if (!this.cfg.virtualOutputDevice && !this.wavFinished) {
-      await sleep(180);
-      if (!this.wavFinished) {
-        this.inst.term.write('\x1b[17~');
-        this.tempMutedForSpeaker = true;
-        this.muted = true;
-      }
+      await sendLine(this.inst.term, '/voice mute');
+      this.tempMutedForSpeaker = true;
+      this.muted = true;
     }
 
     if (!fs.existsSync(this.greetingWavPath)) {
@@ -508,8 +514,8 @@ export class ActiveCallSession {
     this.wavFinished = true;
     if (this.tempMutedForSpeaker && !this.inst.exited) {
       this.tempMutedForSpeaker = false;
-      this.inst.term.write('\x1b[17~');
       this.muted = false;
+      void sendLine(this.inst.term, '/voice mute');
     }
     const elapsed = Date.now() - t0;
     appendTimeline(
@@ -534,13 +540,13 @@ export class ActiveCallSession {
 
   public toggleMute(): boolean {
     if (!this.inst.exited) {
-      this.inst.term.write('\x1b[17~');
       this.muted = !this.muted;
+      void sendLine(this.inst.term, '/voice mute');
       appendTimeline(
         this.inst,
         'cli',
-        this.muted ? '手动切换：麦克风静音 (F6)' : '手动切换：解除静音 (F6)',
-        'F6'
+        this.muted ? '手动切换：麦克风静音 (/voice mute)' : '手动切换：解除静音 (/voice mute)',
+        '/voice mute'
       );
     }
     return this.muted;
@@ -571,10 +577,9 @@ export class ActiveCallSession {
         await sendLine(this.inst.term, '/voice stop');
         await sleep(900);
 
+        const compactedAsr = compactAsrPartials(this.rawAsrSnippets);
         const asrFallback =
-          this.rawAsrSnippets.length > 0
-            ? JSON.stringify(this.rawAsrSnippets.slice(-15))
-            : '[]';
+          compactedAsr.length > 0 ? JSON.stringify(compactedAsr.slice(-8)) : '[]';
 
         const archivePrompt = renderPromptTemplate(this.cfg.archivePromptTemplate, {
           caller: this.callerDisplay,
@@ -635,7 +640,7 @@ export class ActiveCallSession {
                   wechatGuided: Boolean(parsed.wechatGuided),
                   greetingText: this.cfg.greetingText,
                   transcript: Array.isArray(parsed.transcript) ? parsed.transcript : [],
-                  rawAsrSnippets: [...this.rawAsrSnippets],
+                  rawAsrSnippets: compactAsrPartials(this.rawAsrSnippets),
                   emailStatus: this.cfg.smtp.enabled ? 'pending' : 'skipped',
                   emailError: '',
                 };
@@ -654,18 +659,19 @@ export class ActiveCallSession {
       await this.gracefulExit();
     }
 
+    const finalAsr = compactAsrPartials(this.rawAsrSnippets);
     const lastAsrSummary =
-      this.rawAsrSnippets.length > 0
-        ? this.rawAsrSnippets[this.rawAsrSnippets.length - 1]
+      finalAsr.length > 0
+        ? finalAsr[finalAsr.length - 1]
         : '对方未发言或通话极短即挂断';
 
     const fallbackTranscript: TranscriptTurn[] = [
       { speaker: 'assistant', text: `（预播开场白）${this.cfg.greetingText}` },
     ];
-    if (this.rawAsrSnippets.length > 0) {
+    if (finalAsr.length > 0) {
       fallbackTranscript.push({
         speaker: 'caller',
-        text: this.rawAsrSnippets.join(' / '),
+        text: finalAsr.join('\n'),
       });
     }
 
@@ -679,14 +685,14 @@ export class ActiveCallSession {
       urgency: 'low',
       summary: `（兜底归档）${lastAsrSummary.slice(0, 60)}`,
       details:
-        this.rawAsrSnippets.length > 0
-          ? `AI 结构化归档超时，已自动保存流式语音识别记录：${this.rawAsrSnippets.join(' | ')}`
+        finalAsr.length > 0
+          ? `AI 结构化归档超时，已自动保存合并后的语音识别记录：\n${finalAsr.join('\n')}`
           : '电话接通后未捕获到有效语音即挂断。',
       callerContact: '',
       wechatGuided: false,
       greetingText: this.cfg.greetingText,
       transcript: fallbackTranscript,
-      rawAsrSnippets: [...this.rawAsrSnippets],
+      rawAsrSnippets: finalAsr,
       emailStatus: this.cfg.smtp.enabled ? 'pending' : 'skipped',
       emailError: '',
     };
