@@ -3,7 +3,7 @@
 一套**个人自用优先**的 Windows 11 原生 **Gemini 实时语音电话代接工具**。  
 复用本机已登录的 **Antigravity CLI (`agy.exe`) 原生 `/voice live`（Gemini Live 全双工语音）**，在来电接通瞬间通过同音色预录开场白实现**零冷场应答**，随后无缝切入全双工对话记录留言，挂断后自动结构化落盘并通过单向 SMTP 将摘要与完整双边对话上下文发至邮箱。
 
-> 详细架构设计、三期演进边界与阶段验收标准见 [CONSTRUCTION_PLAN.md](./CONSTRUCTION_PLAN.md)。
+> 详细架构设计、三期演进边界与阶段验收标准见 [CONSTRUCTION_PLAN.md](./CONSTRUCTION_PLAN.md)；本机 Windows 11 + Phone Link + VoiceMeeter Banana 完整声卡路由快照与排障手册见 [docs/AUDIO_ROUTING.md](./docs/AUDIO_ROUTING.md)。
 
 ---
 
@@ -95,6 +95,8 @@ npm start
 gemini-call-assist/
 ├── README.md                        # 项目说明与快速上手
 ├── CONSTRUCTION_PLAN.md             # 完整建设规划、进度与验收标准
+├── docs/
+│   └── AUDIO_ROUTING.md             # Windows 11 + Phone Link + VoiceMeeter Banana 全量声卡路由与排障手册
 ├── config.example.json              # 脱敏配置模板（不含任何个人隐私凭据）
 ├── src/
 │   ├── index.ts                     # 服务入口与安全关闭
@@ -147,6 +149,8 @@ gemini-call-assist/
 2. **给 Phone Link 接线**（Phone Link 走系统 `BTAGService`，不出现在音量合成器里）：按 `Win + R` 运行 `mmsys.cpl`，在「播放」里把 **`Voicemeeter Input`** 设为**默认设备**，在「录制」里把 **`Voicemeeter Out B2`** 设为**默认设备**；
 3. **给 `agy.exe` 接线**：发起一次模拟来电让 `agy.exe` 出现在 Windows「设置 → 系统 → 声音 → 音量合成器」中，将其**输出**明确锁定为 **`Voicemeeter AUX Input`**、**输入**锁定为 **`Voicemeeter Out B1`**（Windows 将永久记住）；
 4. 在本机控制台「3. 通话时长、Phone Link 与声卡路由」中点击「刷新声卡列表」，将开场白播放目标选为 `Voicemeeter AUX Input` 并保存，再勾选「启用 `/voice duplex on`」全双工打断。
+
+> 完整四层配置快照、5 个深坑复盘、日常/值守模式快速切换与排障速查表见 **[docs/AUDIO_ROUTING.md](./docs/AUDIO_ROUTING.md)**。
 
 ---
 

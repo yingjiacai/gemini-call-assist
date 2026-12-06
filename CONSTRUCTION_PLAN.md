@@ -210,6 +210,8 @@ ARMED (继续待命，直到本机手动切回 OFF)
 gemini-call-assist/
 ├── README.md                        # ✅ 项目简介、快速开始、虚拟声卡路由与隐私纪律
 ├── CONSTRUCTION_PLAN.md             # ✅ 本文档（持续同步进度）
+├── docs/
+│   └── AUDIO_ROUTING.md             # ✅ 本机四层声卡路由全量快照、深坑复盘与日常切换手册
 ├── .gitattributes                   # ✅ 统一 LF 换行（*.ps1/bat/cmd 保留 CRLF）
 ├── .gitignore                       # ✅ 严格忽略 runtime/、.env、本地个人配置与日志
 ├── package.json                     # ✅ Node 24 + TypeScript 工程与脚本配置
@@ -299,6 +301,7 @@ gemini-call-assist/
   - [x] **实测关键发现**：Phone Link 音频由系统服务 `BTAGService` 托管，不会出现在音量合成器且会忽略「默认通信设备」，需在 `mmsys.cpl` 中将 `Voicemeeter Input`（播放）与 `Voicemeeter Out B2`（录制）设为**默认设备**；同时在 Windows「音量合成器」中将 `agy.exe` 明确锁定为输入 `Voicemeeter Out B1`、输出 `Voicemeeter AUX Input`；
   - [x] 控制台第 3 区将开场白播放设备选为 `Voicemeeter AUX Input` 并开启 `/voice duplex on`；
   - [x] 已实测真机全双工多轮对话打通（首包语音响应 P50 仅 `631ms`），且实机验证 **AI 自主调用内置 `hang_up` 工具（`voice_session_end: hang_up_tool`）→ 自动联动点击 Phone Link `MiniEndButton` 挂断电话并归档**！
+  - [x] 完整四层声卡路由快照、踩坑复盘与日常/值守切换方案已归档至 [docs/AUDIO_ROUTING.md](./docs/AUDIO_ROUTING.md)。
 - **Gate 3 验收**：✅ 真机核心全链路已打通（自动接听 → 零冷场开场白 → 双通道零回声全双工对话 → AI 自主挂断与自动归档）；剩余 `OFF` 防误接与 SMTP 实测可并入 Phase 4 演练一并复核。
 
 #### Phase 4：边界异常压力演练与公开仓库脱敏自检
