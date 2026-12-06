@@ -188,7 +188,10 @@ export function readRealAgyContext(conversationId: string): RealAgyContext | nul
   };
 }
 
-export function listRecentRealAgyContexts(limit = 8): RealAgyContext[] {
+export function listRecentRealAgyContexts(
+  limit = 8,
+  priorityIds: string[] = []
+): RealAgyContext[] {
   const baseDir = getAgyCliDataDir();
   const voiceDir = path.join(baseDir, 'voice_chats');
   const brainDir = path.join(baseDir, 'brain');
@@ -225,13 +228,29 @@ export function listRecentRealAgyContexts(limit = 8): RealAgyContext[] {
     }
   }
 
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of priorityIds) {
+    if (id && /^[0-9a-f-]{36}$/i.test(id) && !seen.has(id)) {
+      seen.add(id);
+      orderedIds.push(id);
+    }
+  }
+
   const sortedIds = [...candidates.entries()]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, limit)
     .map(([id]) => id);
 
-  const results: RealAgyContext[] = [];
   for (const id of sortedIds) {
+    if (orderedIds.length >= limit) break;
+    if (!seen.has(id)) {
+      seen.add(id);
+      orderedIds.push(id);
+    }
+  }
+
+  const results: RealAgyContext[] = [];
+  for (const id of orderedIds.slice(0, limit)) {
     const ctx = readRealAgyContext(id);
     if (ctx) {
       results.push(ctx);

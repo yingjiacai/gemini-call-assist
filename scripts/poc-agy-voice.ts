@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import readline from 'node:readline';
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as pty from 'node-pty';
+import { compactAsrPartials, parseLiveTelemetry, stripAnsi } from '../src/agy/ansiParser.ts';
+import { ensureAudioBridgeExe, resolveAgyBinary } from '../src/agy/greetingBaker.ts';
 
 interface CliOptions {
   smoke: boolean;
@@ -36,21 +37,14 @@ function parseArgs(argv: string[]): CliOptions {
   return { smoke, durationSec, caller, outDevice };
 }
 
-function stripAnsi(input: string): string {
-  return input
-    .replace(/\x1b\[(\d*)C/g, (_m, n) => ' '.repeat(Math.min(Number(n) || 1, 4)))
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b[@-_]/g, '');
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function sendLine(term: pty.IPty, text: string): Promise<void> {
-  if (text.length > 0) {
-    term.write(text);
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (normalized.length > 0) {
+    term.write(normalized);
     await sleep(150);
   }
   term.write('\r');
@@ -65,9 +59,9 @@ async function main(): Promise<void> {
 
   const greetingWavPath = path.join(repoRoot, 'runtime', 'greeting.wav');
   const greetingMetaPath = path.join(repoRoot, 'runtime', 'greeting.meta.json');
-  const audioBridgeExe = path.join(repoRoot, 'runtime', 'bin', 'audio-bridge', 'AudioBridge.exe');
+  const audioBridgeExe = ensureAudioBridgeExe(repoRoot);
 
-  if (!fs.existsSync(greetingWavPath) || !fs.existsSync(audioBridgeExe)) {
+  if (!fs.existsSync(greetingWavPath)) {
     throw new Error(
       `未找到预录开场白 ${greetingWavPath}，请先运行: npm run bake:greeting`
     );
@@ -88,12 +82,7 @@ async function main(): Promise<void> {
     }
   }
 
-  const agyPath = path.join(
-    process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
-    'agy',
-    'bin',
-    'agy.exe'
-  );
+  const agyPath = resolveAgyBinary();
 
   const callId = `poc-${new Date().toISOString().replace(/[:.]/g, '-')}`;
   const jsonRelPath = `call_logs/${callId}.json`;
@@ -148,34 +137,24 @@ async function main(): Promise<void> {
     fs.appendFileSync(cleanPtyLogPath, cleaned, 'utf8');
 
     if (inCallActive) {
-      // Parse live state & streaming caller ASR even across partial TUI cursor redraws
-      const stateMatch = cleaned.match(
-        /(?:Live\s+\d{2}:\d{2}\s*·\s*|\b)(starting|speaking|listening|muted)(?=\s*·|\s+f6\b)/i
-      );
-      if (stateMatch) {
-        const state = stateMatch[1].toLowerCase();
-        if (state !== lastLiveState) {
-          lastLiveState = state;
-          const label =
-            state === 'speaking'
-              ? '🔊 [Gemini 正在说话]'
-              : state === 'listening'
-                ? '👂 [Gemini 正在倾听，请直接说话]'
-                : state === 'muted'
-                  ? '🔇 [麦克风静音中（播放预录开场白防外放回声）]'
-                  : '⏳ [语音通道初始化中]';
-          console.log(label);
-        }
+      const tel = parseLiveTelemetry(cleaned);
+      if (tel.voiceState && tel.voiceState !== lastLiveState) {
+        lastLiveState = tel.voiceState;
+        const label =
+          tel.voiceState === 'speaking'
+            ? '🔊 [Gemini 正在说话]'
+            : tel.voiceState === 'listening'
+              ? '👂 [Gemini 正在倾听，请直接说话]'
+              : tel.voiceState === 'muted'
+                ? '🔇 [麦克风静音中（播放预录开场白防外放回声）]'
+                : '⏳ [语音通道初始化中]';
+        console.log(label);
       }
 
-      const youMatch = cleaned.match(/You:\s*([^·\r\n]+?)(?=\s*·\s*f6|\s*esc\s+hang|$)/i);
-      if (youMatch) {
-        const youText = youMatch[1].trim();
-        if (youText && youText !== lastYouAsr) {
-          lastYouAsr = youText;
-          capturedAsrSnippets.push(youText);
-          console.log(`   💬 [实时识别]: ${youText}`);
-        }
+      if (tel.callerAsr && tel.callerAsr !== lastYouAsr) {
+        lastYouAsr = tel.callerAsr;
+        capturedAsrSnippets.push(tel.callerAsr);
+        console.log(`   💬 [实时识别]: ${tel.callerAsr}`);
       }
     }
   });
@@ -295,12 +274,12 @@ async function main(): Promise<void> {
       12000
     );
 
-    // If playing on physical speakers (no isolated virtual cable), temporarily mute mic (F6)
+    // If playing on physical speakers (no isolated virtual cable), temporarily mute mic
     // while greeting.wav is playing out loud so the room mic doesn't feed the speaker back into Gemini!
     let tempMutedForSpeaker = false;
     if (!opts.outDevice && !wavDone) {
       await sleep(200);
-      term.write('\x1b[17~');
+      await sendLine(term, '/voice mute');
       tempMutedForSpeaker = true;
     }
 
@@ -315,7 +294,7 @@ async function main(): Promise<void> {
 
     // Unmute immediately the split-second greeting.wav finishes on physical speakers!
     if (tempMutedForSpeaker) {
-      term.write('\x1b[17~');
+      await sendLine(term, '/voice mute');
       console.log(
         `🎙️ [T+${Date.now() - tAnswer}ms] 开场白播完，已自动解除静音无缝切入实时倾听！请直接说话！`
       );
@@ -350,8 +329,8 @@ async function main(): Promise<void> {
         rlCall.on('line', (line) => {
           const cmd = line.trim().toLowerCase();
           if (cmd === 'm') {
-            term.write('\x1b[17~');
-            console.log('🔇 已发送 F6 切换麦克风静音');
+            void sendLine(term, '/voice mute');
+            console.log('🔇 已发送 /voice mute 切换麦克风静音');
           } else if (cmd === 'q') {
             clearTimeout(timer);
             rlCall.close();
@@ -375,9 +354,10 @@ async function main(): Promise<void> {
     await sendLine(term, '/voice stop');
     await sleep(1000);
 
+    const compactedAsr = compactAsrPartials(capturedAsrSnippets);
     const recentAsrNote =
-      capturedAsrSnippets.length > 0
-        ? `（补充参考——状态栏实时语音识别捕获到的对方片段记录：${JSON.stringify(capturedAsrSnippets.slice(-12))}，若最后一句话未及提交可参考此记录）`
+      compactedAsr.length > 0
+        ? `（补充参考——状态栏实时语音识别捕获到的对方片段记录：${JSON.stringify(compactedAsr.slice(-8))}，若最后一句话未及提交可参考此记录）`
         : '';
 
     const archivePrompt = `【归档指令】通话已挂断。请立刻将刚才整通电话（来电显示：${opts.caller}，callId：${callId}，时间：${new Date().toISOString()}，系统已向对方播报开场白：「${greetingText}」）${recentAsrNote}按照 AGENTS.md 规定的 JSON Schema 写入文件 ${jsonRelPath}，写完后仅回复 ARCHIVE_DONE: ${jsonRelPath}`;

@@ -12,6 +12,8 @@
     "dev": "node --watch src/index.ts",
     "bake:greeting": "node scripts/bake-greeting.ts",
     "poc:voice": "node scripts/poc-agy-voice.ts",
+    "check:env": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-env.ps1",
+    "inspect:phonelink": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/inspect-phonelink-uia.ps1 -Watch -DurationSec 60",
     "typecheck": "tsc --noEmit",
     "test": "node --test"
   },

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { ConfigStore, AppConfig } from '../config/schema.ts';
 import { syncIsolatedWorkspace } from '../config/rulesGenerator.ts';
 import type { CallDatabase, CallRecord } from '../db/store.ts';
@@ -10,6 +11,7 @@ import {
 } from '../agy/adapter.ts';
 import { compactAsrPartials, type LiveVoiceState } from '../agy/ansiParser.ts';
 import { PowerGuard } from './powerGuard.ts';
+import type { ExternalCallTriggerHooks, PhoneLinkStatus } from './types.ts';
 import { sendCallSummaryEmail } from '../notify/emailNotifier.ts';
 
 export type AssistantSystemState = 'OFF' | 'ARMED' | 'IN_CALL' | 'SUMMARIZING';
@@ -35,6 +37,7 @@ export interface SystemSnapshot {
     timeline: ContextTimelineEntry[];
   };
   powerGuardActive: boolean;
+  phoneLink: PhoneLinkStatus;
   greeting: GreetingStatus;
   activeCall: LiveCallSnapshot | null;
 }
@@ -44,15 +47,18 @@ export class CallManager {
   private readonly db: CallDatabase;
   private readonly baker: GreetingBaker;
   private readonly warmPool: AgyWarmPool;
-  private readonly powerGuard = new PowerGuard();
+  private readonly powerGuard: PowerGuard;
   private readonly workspaceDir: string;
   private readonly broadcast: (event: string, payload: unknown) => void;
+  private triggerHooks: ExternalCallTriggerHooks;
 
   private state: AssistantSystemState = 'OFF';
   private activeSession: ActiveCallSession | null = null;
   private activeCallSnapshot: LiveCallSnapshot | null = null;
   private callWatchdogTimer: NodeJS.Timeout | null = null;
-  private hangupPromise: Promise<CallRecord> | null = null;
+  private hangupPromise: Promise<CallRecord | null> | null = null;
+  private returnArmedAfterCall = false;
+  private startingCallAborted = false;
 
   constructor(params: {
     repoRoot: string;
@@ -61,27 +67,53 @@ export class CallManager {
     configStore: ConfigStore;
     db: CallDatabase;
     broadcast: (event: string, payload: unknown) => void;
+    triggerHooks?: ExternalCallTriggerHooks;
   }) {
     this.configStore = params.configStore;
     this.db = params.db;
     this.workspaceDir = params.workspaceDir;
     this.broadcast = params.broadcast;
+    this.triggerHooks = params.triggerHooks ?? {};
 
     const cfg = this.configStore.get();
     syncIsolatedWorkspace(this.workspaceDir, cfg.workspaceAgentsMd);
 
+    const audioBridgeExe = path.join(params.runtimeDir, 'bin', 'audio-bridge', 'AudioBridge.exe');
+    this.powerGuard = new PowerGuard(audioBridgeExe);
     this.baker = new GreetingBaker(params.repoRoot, params.runtimeDir, params.workspaceDir);
     this.warmPool = new AgyWarmPool(params.repoRoot, params.workspaceDir, cfg, () =>
       this.emitStatus()
     );
   }
 
+  public getState(): AssistantSystemState {
+    return this.state;
+  }
+
+  public setTriggerHooks(hooks: ExternalCallTriggerHooks): void {
+    this.triggerHooks = hooks;
+    this.emitStatus();
+  }
+
+  public notifyExternalStatusChanged(): void {
+    this.emitStatus();
+  }
+
   public getSnapshot(): SystemSnapshot {
     const cfg = this.configStore.get();
+    const phoneLink: PhoneLinkStatus = this.triggerHooks.getExternalStatus?.() ?? {
+      state: 'disabled',
+      detail: '未挂载 Phone Link 监听',
+      incomingCaller: '',
+      activeCallMode: '',
+      autoAnswerEnabled: cfg.phoneLinkEnabled,
+      autoAnswerDelaySeconds: cfg.autoAnswerDelaySeconds,
+    };
     return {
       state: this.state,
       warmPool: this.warmPool.getStatus(),
       powerGuardActive: this.powerGuard.isActive(),
+      phoneLink,
       greeting: this.baker.getStatus(cfg),
       activeCall: this.activeCallSnapshot ? structuredClone(this.activeCallSnapshot) : null,
     };
@@ -94,6 +126,10 @@ export class CallManager {
   public onConfigUpdated(cfg: AppConfig): void {
     syncIsolatedWorkspace(this.workspaceDir, cfg.workspaceAgentsMd);
     this.warmPool.updateConfig(cfg);
+    this.triggerHooks.onConfigUpdated?.({
+      phoneLinkEnabled: cfg.phoneLinkEnabled,
+      autoAnswerDelaySeconds: cfg.autoAnswerDelaySeconds,
+    });
     this.emitStatus();
   }
 
@@ -114,6 +150,7 @@ export class CallManager {
       this.powerGuard.release();
     }
 
+    this.triggerHooks.onSystemStateChanged?.(this.state);
     this.emitStatus();
     return this.getSnapshot();
   }
@@ -158,7 +195,40 @@ export class CallManager {
   }
 
   public getActiveConversationId(): string {
-    return this.warmPool.getActiveConversationId();
+    return this.activeSession?.getConversationId() || this.warmPool.getActiveConversationId();
+  }
+
+  public async resendCallEmail(callId: string): Promise<CallRecord> {
+    const record = this.db.get(callId);
+    if (!record) {
+      throw new Error('未找到对应的通话记录');
+    }
+    const cfg = this.configStore.get();
+    if (!cfg.smtp.host || !cfg.smtp.user || !cfg.smtp.pass || !cfg.smtp.to) {
+      throw new Error('请先完善并保存 SMTP 邮件配置');
+    }
+    this.db.updateEmailStatus(callId, 'pending', '');
+    const pendingRec = this.db.get(callId);
+    if (pendingRec) {
+      this.broadcast('call_updated', pendingRec);
+    }
+
+    try {
+      await sendCallSummaryEmail({ ...cfg.smtp, enabled: true }, record, 1);
+      this.db.updateEmailStatus(callId, 'sent', '');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.db.updateEmailStatus(callId, 'failed', msg);
+      const failedRec = this.db.get(callId);
+      if (failedRec) {
+        this.broadcast('call_updated', failedRec);
+      }
+      throw new Error(`重发失败：${msg}`);
+    }
+
+    const updated = this.db.get(callId) ?? record;
+    this.broadcast('call_updated', updated);
+    return updated;
   }
 
   public async startIncomingCall(callerDisplay: string, allowWhenOff = false): Promise<void> {
@@ -173,6 +243,9 @@ export class CallManager {
     }
 
     const wasArmed = this.state === 'ARMED';
+    this.returnArmedAfterCall = wasArmed;
+    this.startingCallAborted = false;
+
     const cfg = this.configStore.get();
     syncIsolatedWorkspace(this.workspaceDir, cfg.workspaceAgentsMd);
 
@@ -195,6 +268,22 @@ export class CallManager {
 
     try {
       const inst = await this.warmPool.acquireSession(cleanCaller);
+      if (this.startingCallAborted) {
+        try {
+          inst.term.kill();
+        } catch {
+          // ignore
+        }
+        this.activeSession = null;
+        this.activeCallSnapshot = null;
+        this.state = wasArmed ? 'ARMED' : 'OFF';
+        if (wasArmed) {
+          this.warmPool.triggerReplenishIfArmed();
+        }
+        this.emitStatus();
+        return;
+      }
+
       this.activeSession = new ActiveCallSession({
         callId,
         callerDisplay: cleanCaller,
@@ -259,11 +348,26 @@ export class CallManager {
             this.emitStatus();
           }
         },
+        onVoiceSessionEnded: (reason) => {
+          if (this.state === 'IN_CALL' && !this.hangupPromise) {
+            console.log(
+              `🤖 [CallManager] AI 主动结束了实时语音 (end_reason=${reason})，正在同步挂断电话并归档...`
+            );
+            void this.hangupCurrentCall();
+          }
+        },
+        onSessionExited: (exitCode) => {
+          if (this.state === 'IN_CALL' && !this.hangupPromise) {
+            console.warn(`⚠️ 通话期间 agy.exe 意外退出 (code=${exitCode})，正在自动兜底归档并恢复...`);
+            void this.hangupCurrentCall();
+          }
+        },
       });
-
-      (this.activeSession as unknown as { _returnArmed: boolean })._returnArmed = wasArmed;
     } catch (err) {
       this.clearWatchdog();
+      if (this.activeSession) {
+        this.activeSession.forceKill();
+      }
       this.activeSession = null;
       this.activeCallSnapshot = null;
       this.state = wasArmed ? 'ARMED' : 'OFF';
@@ -300,16 +404,23 @@ export class CallManager {
       return await this.hangupPromise;
     }
     if (!this.activeSession) {
+      if (this.state === 'IN_CALL') {
+        this.startingCallAborted = true;
+      }
       return null;
     }
 
     const session = this.activeSession;
-    const returnArmed = Boolean(
-      (session as unknown as { _returnArmed?: boolean })._returnArmed ?? true
-    );
+    const returnArmed = this.returnArmedAfterCall;
     this.clearWatchdog();
     this.state = 'SUMMARIZING';
     this.emitStatus();
+
+    try {
+      await this.triggerHooks.onRequestExternalHangup?.();
+    } catch {
+      // External hangup hook failure must never block archiving
+    }
 
     this.hangupPromise = (async () => {
       try {
@@ -342,6 +453,7 @@ export class CallManager {
         this.activeCallSnapshot = null;
         this.hangupPromise = null;
         this.state = returnArmed ? 'ARMED' : 'OFF';
+        this.triggerHooks.onSystemStateChanged?.(this.state);
         if (returnArmed) {
           this.warmPool.triggerReplenishIfArmed();
         }
@@ -354,8 +466,10 @@ export class CallManager {
 
   public shutdown(): void {
     this.clearWatchdog();
+    this.startingCallAborted = true;
     if (this.activeSession) {
-      this.activeSession.stopWavPlayback();
+      this.activeSession.forceKill();
+      this.activeSession = null;
     }
     this.warmPool.shutdown();
     this.powerGuard.release();

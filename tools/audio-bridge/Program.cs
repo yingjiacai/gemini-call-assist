@@ -17,8 +17,12 @@ internal static class Program
             return cmd switch
             {
                 "list-devices" => ListDevices(),
+                "list-capture-devices" => ListCaptureDevices(),
                 "record-process" => RecordProcess(args.Skip(1).ToArray()),
                 "play" => PlayWav(args.Skip(1).ToArray()),
+                "keep-awake" => KeepAwake(),
+                "uia-inspect" => UiaInspector.RunInspect(args.Skip(1).ToArray()),
+                "phone-link-watch" => PhoneLinkWatcher.RunWatch(args.Skip(1).ToArray()),
                 _ => UnknownCommand(cmd),
             };
         }
@@ -40,12 +44,16 @@ internal static class Program
     {
         Console.WriteLine("Usage:");
         Console.WriteLine("  AudioBridge list-devices");
+        Console.WriteLine("  AudioBridge list-capture-devices");
         Console.WriteLine("  AudioBridge record-process --pid <uint> --out <wavPath> [--max-sec <int>] [--trim]");
         Console.WriteLine("  AudioBridge play --in <wavPath> [--device <nameSubstring>]");
+        Console.WriteLine("  AudioBridge keep-awake");
+        Console.WriteLine("  AudioBridge uia-inspect [--watch] [--duration <sec>] [--max-depth <int>] [--out <file>]");
+        Console.WriteLine("  AudioBridge phone-link-watch [--poll-ms <int>]");
     }
 
     // =========================================================================
-    // 1. List WinMM Output Devices
+    // 1. List WinMM Output & Input Devices
     // =========================================================================
     private static int ListDevices()
     {
@@ -57,6 +65,52 @@ internal static class Program
             {
                 Console.WriteLine($"  [{i}] {caps.szPname}");
             }
+        }
+        return 0;
+    }
+
+    private static int ListCaptureDevices()
+    {
+        uint count = WinMm.waveInGetNumDevs();
+        Console.WriteLine($"Capture devices ({count}):");
+        for (uint i = 0; i < count; i++)
+        {
+            if (WinMm.waveInGetDevCapsW((IntPtr)i, out var caps, (uint)Marshal.SizeOf<WinMm.WAVEINCAPSW>()) == 0)
+            {
+                Console.WriteLine($"  [{i}] {caps.szPname}");
+            }
+        }
+        return 0;
+    }
+
+    // =========================================================================
+    // 1b. Stdin-Bound Wake Lock (prevents system sleep; auto-exits if parent dies)
+    // =========================================================================
+    private static int KeepAwake()
+    {
+        const uint ES_CONTINUOUS = 0x80000000;
+        const uint ES_SYSTEM_REQUIRED = 0x00000001;
+
+        Kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        Console.WriteLine("KEEP_AWAKE_ACTIVE");
+        Console.Out.Flush();
+        try
+        {
+            while (Console.In.ReadLine() is string line)
+            {
+                if (line.Trim().Equals("stop", StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // Stdin closed
+        }
+        finally
+        {
+            Kernel32.SetThreadExecutionState(ES_CONTINUOUS);
         }
         return 0;
     }
@@ -699,6 +753,19 @@ internal static class WinMm
         public uint dwSupport;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct WAVEINCAPSW
+    {
+        public ushort wMid;
+        public ushort wPid;
+        public uint vDriverVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szPname;
+        public uint dwFormats;
+        public ushort wChannels;
+        public ushort wReserved1;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct WAVEHDR
     {
@@ -717,6 +784,12 @@ internal static class WinMm
 
     [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
     public static extern int waveOutGetDevCapsW(IntPtr uDeviceID, out WAVEOUTCAPSW pwoc, uint cbwoc);
+
+    [DllImport("winmm.dll")]
+    public static extern uint waveInGetNumDevs();
+
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+    public static extern int waveInGetDevCapsW(IntPtr uDeviceID, out WAVEINCAPSW pwic, uint cbwic);
 
     [DllImport("winmm.dll")]
     public static extern int waveOutOpen(
@@ -741,6 +814,12 @@ internal static class WinMm
 
     [DllImport("winmm.dll")]
     public static extern int waveOutClose(IntPtr hwo);
+}
+
+internal static class Kernel32
+{
+    [DllImport("kernel32.dll")]
+    public static extern uint SetThreadExecutionState(uint esFlags);
 }
 
 internal static class Wasapi

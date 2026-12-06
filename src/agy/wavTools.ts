@@ -491,6 +491,24 @@ export function sliceWavBuffer(
   return out;
 }
 
+export function readWavDurationSec(wavPath: string): number {
+  if (!fs.existsSync(wavPath)) {
+    return 0;
+  }
+  try {
+    const buf = fs.readFileSync(wavPath);
+    const info = parseWavBuffer(buf);
+    return Math.max(0, Number(info.durationSec.toFixed(2)));
+  } catch {
+    try {
+      const stat = fs.statSync(wavPath);
+      return Math.max(0, Number(((stat.size - 44) / (24000 * 2)).toFixed(2)));
+    } catch {
+      return 0;
+    }
+  }
+}
+
 export function sliceWavFile(
   rawWavPath: string,
   outWavPath: string,

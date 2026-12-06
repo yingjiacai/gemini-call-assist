@@ -32,6 +32,79 @@ export function assertLoopbackHost(host: string): void {
   }
 }
 
+export function isAllowedLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) {
+    return true;
+  }
+  return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(hostHeader.trim());
+}
+
+export function isAllowedLoopbackOrigin(origin: string | undefined): boolean {
+  if (!origin) {
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function parseByteRange(
+  rangeHeader: string,
+  total: number
+): { start: number; end: number } | null {
+  if (!rangeHeader.startsWith('bytes=') || total <= 0) {
+    return null;
+  }
+  const spec = rangeHeader.slice('bytes='.length).split(',')[0]?.trim() ?? '';
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match || (!match[1] && !match[2])) {
+    return null;
+  }
+
+  let start: number;
+  let end: number;
+  if (!match[1]) {
+    // Suffix byte range: bytes=-500
+    const suffixLen = parseInt(match[2], 10);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+      return null;
+    }
+    start = Math.max(0, total - suffixLen);
+    end = total - 1;
+  } else {
+    start = parseInt(match[1], 10);
+    end = match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+    return null;
+  }
+  return { start, end };
+}
+
+export function resolveSafeStaticPath(webDir: string, pathname: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  const relRequest = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const resolvedRoot = path.resolve(webDir);
+  const candidate = path.resolve(resolvedRoot, relRequest);
+  const rel = path.relative(resolvedRoot, candidate);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return null;
+  }
+  return candidate;
+}
+
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -56,6 +129,27 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(data);
 }
 
+function pipeFileSafely(
+  res: ServerResponse,
+  filePath: string,
+  opts?: { start?: number; end?: number }
+): void {
+  const stream = fs.createReadStream(filePath, opts);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: '读取文件流失败' });
+    } else {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
 /**
  * Serves WAV audio with HTTP Range (206 Partial Content) support so HTML5 <audio> can seek arbitrarily.
  */
@@ -68,15 +162,14 @@ function serveWavWithRange(req: IncomingMessage, res: ServerResponse, wavPath: s
   const total = stat.size;
   const rangeHeader = req.headers.range;
 
-  if (rangeHeader && rangeHeader.startsWith('bytes=')) {
-    const parts = rangeHeader.replace(/bytes=/, '').split('-');
-    const start = Math.max(0, parseInt(parts[0], 10) || 0);
-    const end = parts[1] ? Math.min(total - 1, parseInt(parts[1], 10)) : total - 1;
-    if (start >= total || end < start) {
+  if (rangeHeader) {
+    const parsed = parseByteRange(rangeHeader, total);
+    if (!parsed) {
       res.writeHead(416, { 'Content-Range': `bytes */${total}` });
       res.end();
       return;
     }
+    const { start, end } = parsed;
     const chunkSize = end - start + 1;
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${total}`,
@@ -85,7 +178,7 @@ function serveWavWithRange(req: IncomingMessage, res: ServerResponse, wavPath: s
       'Content-Type': 'audio/wav',
       'Cache-Control': 'no-store',
     });
-    fs.createReadStream(wavPath, { start, end }).pipe(res);
+    pipeFileSafely(res, wavPath, { start, end });
     return;
   }
 
@@ -95,7 +188,7 @@ function serveWavWithRange(req: IncomingMessage, res: ServerResponse, wavPath: s
     'Content-Length': total,
     'Cache-Control': 'no-store',
   });
-  fs.createReadStream(wavPath).pipe(res);
+  pipeFileSafely(res, wavPath);
 }
 
 const STATIC_MIME: Record<string, string> = {
@@ -127,19 +220,30 @@ export function createRequestHandler(deps: {
         return;
       }
 
+      if (!isAllowedLoopbackHostHeader(req.headers.host)) {
+        sendJson(res, 403, { error: 'Invalid loopback Host header' });
+        return;
+      }
+
       const method = req.method ?? 'GET';
+      if (method !== 'GET' && method !== 'HEAD' && !isAllowedLoopbackOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: 'Cross-origin mutation blocked' });
+        return;
+      }
+
       const urlObj = new URL(req.url ?? '/', 'http://127.0.0.1');
       const pathname = urlObj.pathname;
 
       if (pathname === '/api/status' && method === 'GET') {
         const cfg = configStore.get();
         const baker = callManager.getBaker();
+        const refresh = urlObj.searchParams.get('refresh') === '1';
         sendJson(res, 200, {
           snapshot: callManager.getSnapshot(),
           config: maskConfigForClient(cfg),
-          models: baker.listAvailableModels(),
+          models: baker.listAvailableModels(refresh),
           voicePersonas: VOICE_PERSONAS,
-          playbackDevices: baker.listPlaybackDevices(),
+          playbackDevices: baker.listPlaybackDevices(refresh),
           defaults: {
             workspaceAgentsMd: DEFAULT_WORKSPACE_AGENTS_MD,
             greetingText: DEFAULT_GREETING_TEXT,
@@ -250,12 +354,13 @@ export function createRequestHandler(deps: {
         }
         const activeId = callManager.getActiveConversationId();
         const bakeId = callManager.getBaker().getStatus(configStore.get()).conversationId;
+        const priorityIds = [activeId, bakeId].filter((x): x is string => Boolean(x));
         sendJson(res, 200, {
           activeConversationId: activeId,
           activeContext: activeId ? readRealAgyContext(activeId) : null,
           bakeConversationId: bakeId,
           bakeContext: bakeId ? readRealAgyContext(bakeId) : null,
-          recentContexts: listRecentRealAgyContexts(8),
+          recentContexts: listRecentRealAgyContexts(8, priorityIds),
         });
         return;
       }
@@ -298,6 +403,14 @@ export function createRequestHandler(deps: {
         return;
       }
 
+      if (pathname.startsWith('/api/calls/') && pathname.endsWith('/resend-email') && method === 'POST') {
+        const rawId = pathname.slice('/api/calls/'.length, -'/resend-email'.length);
+        const id = decodeURIComponent(rawId);
+        const record = await callManager.resendCallEmail(id);
+        sendJson(res, 200, { record });
+        return;
+      }
+
       if (pathname.startsWith('/api/calls/') && method === 'DELETE') {
         const id = decodeURIComponent(pathname.slice('/api/calls/'.length));
         const deleted = db.delete(id);
@@ -321,9 +434,8 @@ export function createRequestHandler(deps: {
         return;
       }
 
-      const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-      const safePath = path.normalize(path.join(webDir, relPath));
-      if (!safePath.startsWith(path.normalize(webDir))) {
+      const safePath = resolveSafeStaticPath(webDir, pathname);
+      if (!safePath) {
         sendJson(res, 403, { error: 'Forbidden' });
         return;
       }
@@ -336,10 +448,14 @@ export function createRequestHandler(deps: {
         'Content-Type': STATIC_MIME[ext] ?? 'application/octet-stream',
         'Cache-Control': 'no-store',
       });
-      fs.createReadStream(safePath).pipe(res);
+      pipeFileSafely(res, safePath);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, 400, { error: msg });
+      if (!res.headersSent) {
+        sendJson(res, 400, { error: msg });
+      } else {
+        res.destroy();
+      }
     }
   };
 }

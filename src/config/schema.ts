@@ -55,6 +55,8 @@ export interface AppConfig {
   archivePromptTemplate: string;
   maxCallDurationSeconds: number;
   virtualOutputDevice: string;
+  phoneLinkEnabled: boolean;
+  autoAnswerDelaySeconds: number;
   smtp: SmtpConfig;
 }
 
@@ -112,6 +114,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   archivePromptTemplate: DEFAULT_ARCHIVE_PROMPT,
   maxCallDurationSeconds: 180,
   virtualOutputDevice: '',
+  phoneLinkEnabled: true,
+  autoAnswerDelaySeconds: 2,
   smtp: {
     enabled: false,
     host: 'smtp.qq.com',
@@ -169,6 +173,14 @@ export function sanitizeConfig(raw: Partial<AppConfig>, existing?: AppConfig): A
     typeof rawSmtp.port === 'number' ? rawSmtp.port : Number(rawSmtp.port ?? base.smtp.port);
   const port = Number.isFinite(portRaw) && portRaw > 0 && portRaw <= 65535 ? portRaw : 465;
 
+  const delayRaw =
+    typeof raw.autoAnswerDelaySeconds === 'number'
+      ? raw.autoAnswerDelaySeconds
+      : Number(raw.autoAnswerDelaySeconds ?? base.autoAnswerDelaySeconds);
+  const autoAnswerDelaySeconds = Number.isFinite(delayRaw)
+    ? Math.min(10, Math.max(0.5, Number(delayRaw.toFixed(1))))
+    : base.autoAnswerDelaySeconds;
+
   return {
     model:
       typeof raw.model === 'string' && raw.model.trim().length > 0
@@ -208,6 +220,9 @@ export function sanitizeConfig(raw: Partial<AppConfig>, existing?: AppConfig): A
       typeof raw.virtualOutputDevice === 'string'
         ? raw.virtualOutputDevice.trim()
         : base.virtualOutputDevice,
+    phoneLinkEnabled:
+      typeof raw.phoneLinkEnabled === 'boolean' ? raw.phoneLinkEnabled : base.phoneLinkEnabled,
+    autoAnswerDelaySeconds,
     smtp: {
       enabled: typeof rawSmtp.enabled === 'boolean' ? rawSmtp.enabled : base.smtp.enabled,
       host: typeof rawSmtp.host === 'string' ? rawSmtp.host.trim() : base.smtp.host,
@@ -231,6 +246,22 @@ export function maskConfigForClient(cfg: AppConfig): AppConfig & { hasSmtpPass: 
   };
 }
 
+function writeJsonFileAtomic(filePath: string, data: unknown): void {
+  const content = JSON.stringify(data, null, 2) + '\n';
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    fs.writeFileSync(filePath, content, 'utf8');
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export class ConfigStore {
   private readonly filePath: string;
   private current: AppConfig;
@@ -243,15 +274,25 @@ export class ConfigStore {
 
   private loadFromDisk(): AppConfig {
     if (!fs.existsSync(this.filePath)) {
-      fs.writeFileSync(this.filePath, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
+      writeJsonFileAtomic(this.filePath, DEFAULT_CONFIG);
       return structuredClone(DEFAULT_CONFIG);
     }
     try {
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<AppConfig>;
       const merged = sanitizeConfig(parsed, DEFAULT_CONFIG);
-      fs.writeFileSync(this.filePath, JSON.stringify(merged, null, 2), 'utf8');
+      writeJsonFileAtomic(this.filePath, merged);
       return merged;
-    } catch {
+    } catch (err) {
+      const backupPath = `${this.filePath}.corrupted.${Date.now()}.bak`;
+      try {
+        fs.copyFileSync(this.filePath, backupPath);
+        console.warn(
+          `⚠️ 检测到配置文件损坏，已备份至 ${backupPath} 并临时回退默认配置:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      } catch {
+        // ignore backup error
+      }
       return structuredClone(DEFAULT_CONFIG);
     }
   }
@@ -262,7 +303,7 @@ export class ConfigStore {
 
   public update(patch: Partial<AppConfig>): AppConfig {
     this.current = sanitizeConfig(patch, this.current);
-    fs.writeFileSync(this.filePath, JSON.stringify(this.current, null, 2), 'utf8');
+    writeJsonFileAtomic(this.filePath, this.current);
     return this.get();
   }
 }

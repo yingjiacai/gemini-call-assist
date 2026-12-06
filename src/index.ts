@@ -3,6 +3,7 @@ import path from 'node:path';
 import { ConfigStore } from './config/schema.ts';
 import { CallDatabase } from './db/store.ts';
 import { CallManager } from './triggers/callManager.ts';
+import { PhoneLinkController } from './triggers/phoneLinkController.ts';
 import { LocalWsHub } from './server/wsHub.ts';
 import {
   STRICT_LOOPBACK_HOST,
@@ -18,7 +19,11 @@ async function main(): Promise<void> {
 
   const host = process.env.HOST ?? STRICT_LOOPBACK_HOST;
   assertLoopbackHost(host);
-  const port = Number(process.env.PORT ?? 4321);
+  const rawPort = Number(process.env.PORT ?? 4321);
+  if (!Number.isInteger(rawPort) || rawPort <= 0 || rawPort > 65535) {
+    throw new Error(`无效端口号 PORT=${process.env.PORT}`);
+  }
+  const port = rawPort;
 
   const configStore = new ConfigStore(runtimeDir);
   const db = new CallDatabase(path.join(runtimeDir, 'assistant.db'));
@@ -34,6 +39,27 @@ async function main(): Promise<void> {
       wsHub?.broadcast(event, payload);
     },
   });
+
+  const phoneLinkController = new PhoneLinkController({
+    repoRoot,
+    initialConfig: configStore.get(),
+    callbacks: {
+      getSystemState: () => callManager.getState(),
+      onCallAnswered: (callerDisplay) => callManager.startIncomingCall(callerDisplay, false),
+      onRemoteCallEnded: async () => {
+        await callManager.hangupCurrentCall();
+      },
+      onStatusChanged: () => callManager.notifyExternalStatusChanged(),
+    },
+  });
+
+  callManager.setTriggerHooks({
+    onRequestExternalHangup: () => phoneLinkController.hangupExternalCall(),
+    onSystemStateChanged: (st) => phoneLinkController.onSystemStateChanged(st),
+    onConfigUpdated: (cfg) => phoneLinkController.updateConfig(cfg),
+    getExternalStatus: () => phoneLinkController.getStatus(),
+  });
+  phoneLinkController.start();
 
   const handler = createRequestHandler({
     webDir,
@@ -58,8 +84,14 @@ async function main(): Promise<void> {
     console.log('============================================================');
   });
 
+  let shuttingDown = false;
   const shutdown = () => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     console.log('\n⏹️ 正在安全关闭服务与释放防休眠/预热实例...');
+    phoneLinkController.shutdown();
     callManager.shutdown();
     wsHub?.close();
     server.close(() => {

@@ -35,8 +35,26 @@ export function parseLiveTelemetry(cleanedChunk: string): ParsedLiveTelemetry {
   return { voiceState, callerAsr };
 }
 
+const PUNCT_OR_SPACE_RE = /[\s，。？！、,.?!：:；;“”"'…·-]/;
+
 function normalizeForOverlap(s: string): string {
   return s.replace(/[\s，。？！、,.?!：:；;“”"'…·-]/g, '');
+}
+
+/**
+ * Finds the raw end index in `raw` right after the first `normLen` non-punctuation characters.
+ */
+function rawIndexAfterNormalizedLength(raw: string, normLen: number): number {
+  let count = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (!PUNCT_OR_SPACE_RE.test(raw[i])) {
+      count++;
+      if (count >= normLen) {
+        return i + 1;
+      }
+    }
+  }
+  return raw.length;
 }
 
 /**
@@ -74,24 +92,13 @@ export function compactAsrPartials(rawPartials: string[]): string[] {
 
     // Case 3: Status bar scrolled horizontally with overlap between prev suffix and new prefix
     let merged = false;
-    const maxOverlap = Math.min(prev.length, cleaned.length);
-    for (let len = maxOverlap; len >= 4; len--) {
-      const suffix = normalizeForOverlap(prev.slice(-len));
-      const prefix = normalizeForOverlap(cleaned.slice(0, len + 4));
-      if (suffix.length >= 4 && prefix.startsWith(suffix)) {
-        // Find exact character overlap in raw strings if possible
-        let exactLen = 0;
-        for (let k = Math.min(prev.length, cleaned.length); k >= 3; k--) {
-          if (prev.endsWith(cleaned.slice(0, k))) {
-            exactLen = k;
-            break;
-          }
-        }
-        if (exactLen >= 3) {
-          result[result.length - 1] = prev + cleaned.slice(exactLen);
-        } else {
-          result[result.length - 1] = cleaned;
-        }
+    const maxNormOverlap = Math.min(normPrev.length, normNew.length);
+    for (let normLen = maxNormOverlap; normLen >= 4; normLen--) {
+      const suffix = normPrev.slice(-normLen);
+      if (normNew.startsWith(suffix)) {
+        const cutIdx = rawIndexAfterNormalizedLength(cleaned, normLen);
+        const tail = cleaned.slice(cutIdx);
+        result[result.length - 1] = tail ? prev + tail : prev;
         merged = true;
         break;
       }

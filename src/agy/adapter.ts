@@ -29,16 +29,34 @@ export interface ActiveCallEvents {
   onVoiceStateChanged?: (state: LiveVoiceState) => void;
   onCallerAsr?: (text: string) => void;
   onTimelineUpdated?: (entries: ContextTimelineEntry[]) => void;
+  onVoiceSessionEnded?: (endReason: string) => void;
+  onSessionExited?: (exitCode: number) => void;
+}
+
+/**
+ * Inspects an agy session log file and returns the `end_reason` (e.g. `hang_up_tool`)
+ * if `/voice live` has ended AFTER the most recent `voice_session_start`.
+ */
+export function detectVoiceSessionEndReason(logContent: string): string | null {
+  const startIdx = logContent.lastIndexOf('event voice_session_start');
+  if (startIdx < 0) {
+    return null;
+  }
+  const tail = logContent.slice(startIdx);
+  const match = tail.match(/event voice_session_end\b[^\r\n]*\bend_reason:([^\s\]]+)/);
+  return match ? match[1] : null;
 }
 
 export interface ManagedAgyInstance {
   term: pty.IPty;
+  logPath: string;
   cleanBuffer: string;
   exited: boolean;
   timeline: ContextTimelineEntry[];
   nextSeq: number;
   ackReply: string;
   onDataListeners: Array<(cleaned: string) => void>;
+  onExitListeners: Array<(exitCode: number) => void>;
   onTimelineChange?: (entries: ContextTimelineEntry[]) => void;
 }
 
@@ -67,17 +85,50 @@ function sleep(ms: number): Promise<void> {
 }
 
 async function sendLine(term: pty.IPty, text: string): Promise<void> {
-  if (text.length > 0) {
-    term.write(text);
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (normalized.length > 0) {
+    term.write(normalized);
     await sleep(150);
   }
   term.write('\r');
+}
+
+function pruneOldSessionLogs(logsDir: string, keep = 20): void {
+  try {
+    const files = fs
+      .readdirSync(logsDir)
+      .filter((f) => /^session-.*\.agy-cli\.log$/i.test(f))
+      .map((f) => {
+        const full = path.join(logsDir, f);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(full).mtimeMs;
+        } catch {
+          // ignore
+        }
+        return { full, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    for (const stale of files.slice(keep)) {
+      try {
+        fs.unlinkSync(stale.full);
+      } catch {
+        // ignore locked files
+      }
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export class AgyWarmPool {
   private readonly repoRoot: string;
   private readonly workspaceDir: string;
   private warmInstance: ManagedAgyInstance | null = null;
+  private pendingWarmTerm: pty.IPty | null = null;
+  private warmGeneration = 0;
+  private sessionSeq = 0;
   private warmStatus: WarmStatus = 'idle';
   private warmError = '';
   private desiredArmed = false;
@@ -122,8 +173,12 @@ export class AgyWarmPool {
 
     this.currentConfig = cfg;
 
-    if (this.desiredArmed && this.warmInstance && needsRecycle) {
-      this.disposeWarmInstance();
+    if (
+      this.desiredArmed &&
+      needsRecycle &&
+      (this.warmInstance || this.warmStatus === 'warming')
+    ) {
+      this.invalidateWarm();
       void this.ensureWarm();
     }
   }
@@ -133,7 +188,7 @@ export class AgyWarmPool {
     if (armed) {
       void this.ensureWarm();
     } else {
-      this.disposeWarmInstance();
+      this.invalidateWarm();
       this.setStatus('idle');
     }
   }
@@ -142,10 +197,12 @@ export class AgyWarmPool {
     if (this.warmInstance && !this.warmInstance.exited && this.warmStatus === 'ready') {
       const inst = this.warmInstance;
       this.warmInstance = null;
+      this.warmGeneration++;
       this.setStatus('idle');
       return inst;
     }
-    this.disposeWarmInstance();
+    this.invalidateWarm();
+    this.setStatus('idle');
     return await this.spawnAndBriefInstance(callerDisplay);
   }
 
@@ -157,7 +214,7 @@ export class AgyWarmPool {
 
   public shutdown(): void {
     this.desiredArmed = false;
-    this.disposeWarmInstance();
+    this.invalidateWarm();
     this.setStatus('idle');
   }
 
@@ -165,6 +222,20 @@ export class AgyWarmPool {
     this.warmStatus = status;
     this.warmError = error;
     this.onUpdate?.();
+  }
+
+  private invalidateWarm(): void {
+    this.warmGeneration++;
+    if (this.pendingWarmTerm) {
+      const pending = this.pendingWarmTerm;
+      this.pendingWarmTerm = null;
+      try {
+        pending.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.disposeWarmInstance();
   }
 
   private disposeWarmInstance(): void {
@@ -185,31 +256,67 @@ export class AgyWarmPool {
     if (!this.desiredArmed || this.warmInstance || this.warmStatus === 'warming') {
       return;
     }
+    const gen = ++this.warmGeneration;
     this.setStatus('warming');
     try {
-      const inst = await this.spawnAndBriefInstance('待接入来电');
-      if (!this.desiredArmed) {
-        try {
-          inst.term.kill();
-        } catch {
-          // ignore
+      const inst = await this.spawnAndBriefInstance(
+        '待接入来电',
+        (term) => {
+          if (gen === this.warmGeneration && this.desiredArmed) {
+            this.pendingWarmTerm = term;
+          } else {
+            try {
+              term.kill();
+            } catch {
+              // ignore
+            }
+          }
+        },
+        () => gen !== this.warmGeneration || !this.desiredArmed
+      );
+
+      if (this.pendingWarmTerm === inst.term) {
+        this.pendingWarmTerm = null;
+      }
+
+      if (gen !== this.warmGeneration || !this.desiredArmed) {
+        if (!inst.exited) {
+          try {
+            inst.term.kill();
+          } catch {
+            // ignore
+          }
         }
-        this.setStatus('idle');
+        if (!this.desiredArmed) {
+          this.setStatus('idle');
+        }
         return;
       }
       this.warmInstance = inst;
       this.setStatus('ready');
     } catch (err) {
+      if (gen !== this.warmGeneration || !this.desiredArmed) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus('error', msg);
     }
   }
 
-  private async spawnAndBriefInstance(callerLabel: string): Promise<ManagedAgyInstance> {
+  private async spawnAndBriefInstance(
+    callerLabel: string,
+    onTermSpawned?: (term: pty.IPty) => void,
+    shouldAbort?: () => boolean
+  ): Promise<ManagedAgyInstance> {
     const cfg = this.currentConfig;
     const agyPath = resolveAgyBinary();
-    const logPath = path.join(this.workspaceDir, 'call_logs', 'warm-pool.agy-cli.log');
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    const logsDir = path.join(this.workspaceDir, 'call_logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    pruneOldSessionLogs(logsDir, 20);
+    const logPath = path.join(
+      logsDir,
+      `session-${Date.now()}-${++this.sessionSeq}.agy-cli.log`
+    );
 
     // Keep playbackSpeed: 1 in agy --settings to avoid agy's Windows mute bug when speed != 1
     const sessionSettings = JSON.stringify({
@@ -242,15 +349,18 @@ export class AgyWarmPool {
         env: { ...process.env, TERM: 'xterm-256color' },
       }
     );
+    onTermSpawned?.(term);
 
     const inst: ManagedAgyInstance = {
       term,
+      logPath,
       cleanBuffer: '',
       exited: false,
       timeline: [],
       nextSeq: 1,
       ackReply: '',
       onDataListeners: [],
+      onExitListeners: [],
       onTimelineChange: () => this.onUpdate?.(),
     };
 
@@ -282,8 +392,14 @@ export class AgyWarmPool {
       }
     });
 
-    term.onExit(() => {
+    term.onExit((e) => {
       inst.exited = true;
+      if (this.pendingWarmTerm === term) {
+        this.pendingWarmTerm = null;
+      }
+      for (const fn of [...inst.onExitListeners]) {
+        fn(e.exitCode);
+      }
       if (this.warmInstance === inst) {
         this.warmInstance = null;
         if (this.desiredArmed) {
@@ -299,12 +415,18 @@ export class AgyWarmPool {
       !inst.cleanBuffer.includes('Google AI') &&
       Date.now() - tStart < 20000
     ) {
+      if (shouldAbort?.()) {
+        throw new Error('预热已取消');
+      }
       if (inst.exited) {
         throw new Error('agy.exe 在启动阶段意外退出');
       }
       await sleep(120);
     }
     await sleep(600);
+    if (shouldAbort?.()) {
+      throw new Error('预热已取消');
+    }
 
     // Send User-authored Turn-1 Pre-Call Briefing Prompt!
     const renderedPreCallPrompt = renderPromptTemplate(cfg.preCallPromptTemplate, {
@@ -326,6 +448,9 @@ export class AgyWarmPool {
     const tSeed = Date.now();
     let matchedAck = false;
     while (Date.now() - tSeed < 18000) {
+      if (shouldAbort?.()) {
+        throw new Error('预热已取消');
+      }
       if (inst.exited) {
         throw new Error('agy.exe 在等待第 1 轮确认回复时退出');
       }
@@ -360,8 +485,10 @@ export class AgyWarmPool {
   }
 
   public getActiveConversationId(): string {
-    const logPath = path.join(this.workspaceDir, 'call_logs', 'warm-pool.agy-cli.log');
-    return extractConversationIdFromLog(logPath) ?? '';
+    if (this.warmInstance) {
+      return extractConversationIdFromLog(this.warmInstance.logPath) ?? '';
+    }
+    return '';
   }
 }
 
@@ -382,6 +509,8 @@ export class ActiveCallSession {
   private lastVoiceState: LiveVoiceState | null = null;
   private lastAsr = '';
   private readonly rawAsrSnippets: string[] = [];
+  private voiceEndPollTimer: NodeJS.Timeout | null = null;
+  private voiceAlreadyStopped = false;
 
   constructor(params: {
     callId: string;
@@ -406,11 +535,71 @@ export class ActiveCallSession {
     return [...this.inst.timeline];
   }
 
+  public getConversationId(): string {
+    return extractConversationIdFromLog(this.inst.logPath) ?? '';
+  }
+
+  public forceKill(): void {
+    this.stopVoiceEndMonitor();
+    this.stopWavPlayback();
+    this.inst.onDataListeners.length = 0;
+    this.inst.onExitListeners.length = 0;
+    if (!this.inst.exited) {
+      try {
+        this.inst.term.kill();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private stopVoiceEndMonitor(): void {
+    if (this.voiceEndPollTimer) {
+      clearInterval(this.voiceEndPollTimer);
+      this.voiceEndPollTimer = null;
+    }
+  }
+
+  private startVoiceEndMonitor(events: ActiveCallEvents): void {
+    this.stopVoiceEndMonitor();
+    this.voiceEndPollTimer = setInterval(() => {
+      if (this.inst.exited || this.voiceAlreadyStopped) {
+        this.stopVoiceEndMonitor();
+        return;
+      }
+      try {
+        if (!fs.existsSync(this.inst.logPath)) {
+          return;
+        }
+        const content = fs.readFileSync(this.inst.logPath, 'utf8');
+        const reason = detectVoiceSessionEndReason(content);
+        if (reason) {
+          this.voiceAlreadyStopped = true;
+          this.stopVoiceEndMonitor();
+          appendTimeline(
+            this.inst,
+            'voice_event',
+            `AI 主动结束语音会话 (end_reason=${reason})`,
+            '已检测到 agy /voice 自主挂断，正在同步挂断 Phone Link 并进入归档...'
+          );
+          events.onVoiceSessionEnded?.(reason);
+        }
+      } catch {
+        // ignore transient read errors
+      }
+    }, 300);
+    this.voiceEndPollTimer.unref();
+  }
+
   public async startZeroColdStart(events: ActiveCallEvents): Promise<void> {
     const t0 = Date.now();
     this.inst.onTimelineChange = (entries) => {
       events.onTimelineUpdated?.(entries);
     };
+    this.inst.onExitListeners.push((exitCode) => {
+      this.stopWavPlayback();
+      events.onSessionExited?.(exitCode);
+    });
 
     this.inst.onDataListeners.push((cleaned) => {
       const tel = parseLiveTelemetry(cleaned);
@@ -461,6 +650,9 @@ export class ActiveCallSession {
           this.onWavEnded(t0, events);
         }
       });
+      this.wavPlayer.on('error', () => {
+        this.onWavEnded(t0, events);
+      });
       this.wavPlayer.on('close', () => {
         this.onWavEnded(t0, events);
       });
@@ -491,11 +683,20 @@ export class ActiveCallSession {
       await sleep(100);
     }
 
-    if (!this.cfg.virtualOutputDevice && !this.wavFinished) {
-      await sendLine(this.inst.term, '/voice mute');
+    // Set speaker-echo mute guard BEFORE awaiting sendLine to avoid race if WAV finishes mid-write
+    if (!this.cfg.virtualOutputDevice && !this.wavFinished && !this.inst.exited) {
       this.tempMutedForSpeaker = true;
       this.muted = true;
+      await sendLine(this.inst.term, '/voice mute');
+      if (this.wavFinished && this.tempMutedForSpeaker && !this.inst.exited) {
+        this.tempMutedForSpeaker = false;
+        this.muted = false;
+        await sendLine(this.inst.term, '/voice mute');
+      }
     }
+
+    // Monitor agy's session log for autonomous `voice_session_end` (e.g. AI invoked built-in `hang_up` tool)
+    this.startVoiceEndMonitor(events);
 
     if (!fs.existsSync(this.greetingWavPath)) {
       appendTimeline(
@@ -561,6 +762,7 @@ export class ActiveCallSession {
   }
 
   public async hangupAndSummarize(): Promise<CallRecord> {
+    this.stopVoiceEndMonitor();
     this.stopWavPlayback();
     const durationSec = Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
     const createdAt = new Date(this.startedAtMs).toISOString();
@@ -568,14 +770,19 @@ export class ActiveCallSession {
     const jsonAbsPath = path.join(this.workspaceDir, jsonRelPath);
 
     this.inst.onDataListeners.length = 0;
+    this.inst.onExitListeners.length = 0;
 
     try {
       if (!this.inst.exited) {
         this.inst.term.write('\x15');
         await sleep(100);
-        appendTimeline(this.inst, 'cli', '挂断结束实时语音', '/voice stop');
-        await sendLine(this.inst.term, '/voice stop');
-        await sleep(900);
+        if (!this.voiceAlreadyStopped) {
+          appendTimeline(this.inst, 'cli', '挂断结束实时语音', '/voice stop');
+          await sendLine(this.inst.term, '/voice stop');
+          await sleep(900);
+        } else {
+          await sleep(400);
+        }
 
         const compactedAsr = compactAsrPartials(this.rawAsrSnippets);
         const asrFallback =

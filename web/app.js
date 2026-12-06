@@ -3,7 +3,9 @@ const $ = (id) => document.getElementById(id);
 let currentSnapshot = null;
 let serverDefaults = null;
 let callTimerInterval = null;
+let activeTimerStartMs = null;
 let audioVersionCounter = Date.now();
+let wsHasConnectedOnce = false;
 
 // Waveform trimmer state
 let currentTrimInfo = null;
@@ -504,6 +506,23 @@ function renderSnapshot(snap) {
   $('warmPoolBadge').textContent = `预热池：${wpMap[snap.warmPool.status] || snap.warmPool.status}`;
   $('powerGuardBadge').textContent = `防休眠：${snap.powerGuardActive ? '🟢 已锁定不睡眠' : '未启用'}`;
 
+  if (snap.phoneLink) {
+    const pl = snap.phoneLink;
+    const plIcon =
+      pl.state === 'watching'
+        ? '🟢'
+        : pl.state === 'ringing' || pl.state === 'answering'
+          ? '🔔'
+          : pl.state === 'in_call'
+            ? '📞'
+            : pl.state === 'starting'
+              ? '⏳'
+              : pl.state === 'disabled'
+                ? '⚪'
+                : '⚠️';
+    $('phoneLinkBadge').textContent = `Phone Link：${plIcon} ${pl.detail || pl.state}`;
+  }
+
   const activeTimeline = snap.activeCall ? snap.activeCall.timeline : snap.warmPool.timeline;
   renderTimeline(activeTimeline);
 
@@ -569,11 +588,13 @@ function renderSnapshot(snap) {
       $('muteCallBtn').textContent = snap.activeCall.muted ? '🔊 取消静音' : '🔇 切换静音';
 
       if (snap.activeCall.asrHistory.length > 0) {
-        $('asrStreamList').style.whiteSpace = 'pre-line';
-        $('asrStreamList').textContent = snap.activeCall.asrHistory
-          .slice(-5)
+        const asrEl = $('asrStreamList');
+        asrEl.style.whiteSpace = 'pre-line';
+        asrEl.textContent = snap.activeCall.asrHistory
+          .slice(-30)
           .map((line) => `• ${line}`)
           .join('\n');
+        asrEl.scrollTop = asrEl.scrollHeight;
       } else {
         $('asrStreamList').textContent = '等待对方开口说话...';
       }
@@ -589,7 +610,11 @@ function renderSnapshot(snap) {
 }
 
 function startCallTimer(startedAtMs) {
+  if (activeTimerStartMs === startedAtMs && callTimerInterval) {
+    return;
+  }
   clearInterval(callTimerInterval);
+  activeTimerStartMs = startedAtMs;
   const tick = () => {
     const sec = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
     const mm = String(Math.floor(sec / 60)).padStart(2, '0');
@@ -602,6 +627,8 @@ function startCallTimer(startedAtMs) {
 
 function stopCallTimer() {
   clearInterval(callTimerInterval);
+  callTimerInterval = null;
+  activeTimerStartMs = null;
 }
 
 function populateForm(data) {
@@ -648,6 +675,8 @@ function populateForm(data) {
   $('ackKeywordInput').value = cfg.ackKeyword || '我知道了';
   $('archivePromptInput').value = cfg.archivePromptTemplate || '';
 
+  $('phoneLinkEnabledInput').checked = cfg.phoneLinkEnabled !== false;
+  $('autoAnswerDelayInput').value = cfg.autoAnswerDelaySeconds ?? 2;
   $('maxDurationInput').value = cfg.maxCallDurationSeconds || 180;
 
   const devSel = $('outputDeviceSelect');
@@ -717,6 +746,16 @@ function renderCallLogs(calls) {
             </details>`
           : '';
 
+      const resendBtn =
+        c.emailStatus === 'failed' || c.emailStatus === 'skipped'
+          ? `<button class="btn btn-outline btn-resend-email" data-id="${escapeHtml(c.id)}" style="padding:3px 9px;font-size:12px;">📧 重发邮件</button>`
+          : '';
+
+      const emailErrLine =
+        c.emailStatus === 'failed' && c.emailError
+          ? `<div class="field-hint" style="color:#fca5a5;margin:4px 0 6px;">邮件发送失败原因：${escapeHtml(c.emailError)}</div>`
+          : '';
+
       return `<article class="call-card">
         <div class="call-card-top">
           <div class="call-card-meta">
@@ -727,10 +766,12 @@ function renderCallLogs(calls) {
           </div>
           <div class="call-card-meta">
             ${mailMap[c.emailStatus] || ''}
+            ${resendBtn}
             <span class="sub-status">${new Date(c.createdAt).toLocaleString('zh-CN')} · ${c.durationSec}s</span>
             <button class="btn btn-outline btn-delete-call" data-id="${escapeHtml(c.id)}" style="padding:3px 9px;font-size:12px;">删除</button>
           </div>
         </div>
+        ${emailErrLine}
         <div class="call-summary">${escapeHtml(c.summary)}</div>
         <div class="call-details">${escapeHtml(c.details)}</div>
         <details class="transcript-details">
@@ -743,6 +784,23 @@ function renderCallLogs(calls) {
       </article>`;
     })
     .join('');
+
+  container.querySelectorAll('.btn-resend-email').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-id');
+      try {
+        btn.disabled = true;
+        showToast('📧 正在重新发送通话记录邮件...');
+        await api(`/api/calls/${encodeURIComponent(id)}/resend-email`, { method: 'POST' });
+        await loadCallLogs();
+        showToast('🎉 邮件已成功重新发送！');
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
 
   container.querySelectorAll('.btn-delete-call').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -772,6 +830,13 @@ async function loadCallLogs() {
 
 function connectWebSocket() {
   const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.addEventListener('open', () => {
+    $('wsConnBadge').textContent = '控制台连接：🟢 已连通';
+    if (wsHasConnectedOnce) {
+      void loadCallLogs();
+    }
+    wsHasConnectedOnce = true;
+  });
   ws.addEventListener('message', (ev) => {
     try {
       const { event, payload } = JSON.parse(ev.data);
@@ -793,6 +858,7 @@ function connectWebSocket() {
     }
   });
   ws.addEventListener('close', () => {
+    $('wsConnBadge').textContent = '控制台连接：🔴 已断开，自动重连中...';
     setTimeout(connectWebSocket, 2000);
   });
 }
@@ -1091,6 +1157,13 @@ $('bakeGreetingBtn').addEventListener('click', async () => {
     }
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    const busy =
+      currentSnapshot &&
+      (currentSnapshot.greeting.baking ||
+        currentSnapshot.state === 'IN_CALL' ||
+        currentSnapshot.state === 'SUMMARIZING');
+    $('bakeGreetingBtn').disabled = Boolean(busy);
   }
 });
 
@@ -1121,17 +1194,48 @@ $('saveAllScriptBtn').addEventListener('click', async () => {
   }
 });
 
+$('refreshDevicesBtn').addEventListener('click', async () => {
+  try {
+    $('refreshDevicesBtn').disabled = true;
+    const data = await api('/api/status?refresh=1');
+    const devSel = $('outputDeviceSelect');
+    const currentSelected = devSel.value;
+    const playbackDevices = data.playbackDevices || [];
+    devSel.innerHTML = '<option value="">跟随系统默认扬声器（本机直接试听测试）</option>';
+    for (const dev of playbackDevices) {
+      const opt = document.createElement('option');
+      opt.value = dev;
+      opt.textContent = dev;
+      devSel.appendChild(opt);
+    }
+    if (currentSelected && !playbackDevices.includes(currentSelected)) {
+      const opt = document.createElement('option');
+      opt.value = currentSelected;
+      opt.textContent = `${currentSelected} (已保存)`;
+      devSel.appendChild(opt);
+    }
+    devSel.value = currentSelected;
+    showToast(`🔄 已刷新声卡列表（检测到 ${playbackDevices.length} 个播放设备）`);
+  } catch (err) {
+    showToast(`刷新声卡失败：${err.message}`, true);
+  } finally {
+    $('refreshDevicesBtn').disabled = false;
+  }
+});
+
 $('saveAudioBtn').addEventListener('click', async () => {
   try {
     const res = await api('/api/config', {
       method: 'PUT',
       body: JSON.stringify({
+        phoneLinkEnabled: $('phoneLinkEnabledInput').checked,
+        autoAnswerDelaySeconds: Number($('autoAnswerDelayInput').value) || 2,
         maxCallDurationSeconds: Number($('maxDurationInput').value) || 180,
         virtualOutputDevice: $('outputDeviceSelect').value,
       }),
     });
     renderSnapshot(res.snapshot);
-    showToast('✅ 声卡与时长设置已保存');
+    showToast('✅ Phone Link 与声卡设置已保存');
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1168,11 +1272,21 @@ function collectSmtpForm() {
 
 $('saveSmtpBtn').addEventListener('click', async () => {
   try {
-    await api('/api/config', {
+    const res = await api('/api/config', {
       method: 'PUT',
       body: JSON.stringify({ smtp: collectSmtpForm() }),
     });
-    await loadInitialState();
+    if (res.config?.smtp) {
+      $('smtpEnabledInput').checked = Boolean(res.config.smtp.enabled);
+      $('smtpHostInput').value = res.config.smtp.host || '';
+      $('smtpPortInput').value = res.config.smtp.port || 465;
+      $('smtpUserInput').value = res.config.smtp.user || '';
+      $('smtpPassInput').value = res.config.smtp.pass || '';
+      $('smtpToInput').value = res.config.smtp.to || '';
+    }
+    if (res.snapshot) {
+      renderSnapshot(res.snapshot);
+    }
     showToast('✅ 邮件通知设置已保存');
   } catch (err) {
     showToast(err.message, true);
@@ -1197,6 +1311,7 @@ $('testSmtpBtn').addEventListener('click', async () => {
 
 $('simCallBtn').addEventListener('click', async () => {
   try {
+    $('simCallBtn').disabled = true;
     const callerDisplay = $('simCallerInput').value.trim() || '模拟来电';
     await api('/api/call/simulate', {
       method: 'POST',
@@ -1205,6 +1320,13 @@ $('simCallBtn').addEventListener('click', async () => {
     showToast('📞 模拟通话已启动！可在透视窗查看实时上下文');
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    const busy =
+      currentSnapshot &&
+      (currentSnapshot.greeting.baking ||
+        currentSnapshot.state === 'IN_CALL' ||
+        currentSnapshot.state === 'SUMMARIZING');
+    $('simCallBtn').disabled = Boolean(busy);
   }
 });
 

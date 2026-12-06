@@ -19,6 +19,8 @@
           <span id="systemStateBadge" class="badge badge-off">已关闭 OFF</span>
           <span id="warmPoolBadge" class="sub-status">预热池：空闲</span>
           <span id="powerGuardBadge" class="sub-status">防休眠：未启用</span>
+          <span id="phoneLinkBadge" class="sub-status">Phone Link：检测中...</span>
+          <span id="wsConnBadge" class="sub-status">控制台连接：⏳ 连接中...</span>
         </div>
       </div>
       <div class="topbar-right">
@@ -48,7 +50,7 @@
             <span id="liveVoiceState" class="voice-state-pill">🎵 正在播放预录开场白</span>
           </div>
           <div class="call-actions">
-            <button id="muteCallBtn" class="btn btn-outline">🔇 切换静音 (F6)</button>
+            <button id="muteCallBtn" class="btn btn-outline">🔇 切换静音</button>
             <button id="hangupCallBtn" class="btn btn-danger">⏹️ 挂断并归档</button>
           </div>
         </div>
@@ -313,16 +315,30 @@
     <!-- 第 3 区：硬件通道与 SMTP 单向邮件通知 -->
     <div class="grid-two">
       <section class="card">
-        <h2>🔊 3. 通话时长与声卡路由</h2>
-        <p class="muted section-desc">本机测试时保持默认扬声器即可；连手机 Phone Link 实战时再指定虚拟声卡通道。</p>
+        <h2>🔊 3. 通话时长、Phone Link 与声卡路由</h2>
+        <p class="muted section-desc">本机测试时保持默认扬声器即可；连手机 Phone Link 实战时开启自动接听并指定虚拟声卡通道。</p>
 
-        <div class="form-group">
-          <label for="maxDurationInput">单通电话最长看门狗时长（秒）</label>
-          <input id="maxDurationInput" type="number" min="20" max="600" value="180" />
+        <div class="checkbox-row">
+          <input id="phoneLinkEnabledInput" type="checkbox" checked />
+          <label for="phoneLinkEnabledInput">启用 Phone Link UIA3 自动接听与挂断联动（仅 <code>ARMED</code> 时生效）</label>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="autoAnswerDelayInput">来电响铃延时接听（秒）</label>
+            <input id="autoAnswerDelayInput" type="number" step="0.5" min="0.5" max="10" value="2" />
+          </div>
+          <div class="form-group">
+            <label for="maxDurationInput">单通最长看门狗时长（秒）</label>
+            <input id="maxDurationInput" type="number" min="20" max="600" value="180" />
+          </div>
         </div>
 
         <div class="form-group">
-          <label for="outputDeviceSelect">开场白 WAV 播放目标声卡</label>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+            <label for="outputDeviceSelect" style="margin-bottom:0;">开场白 WAV 播放目标声卡</label>
+            <button id="refreshDevicesBtn" type="button" class="btn-chip">🔄 刷新声卡列表</button>
+          </div>
           <select id="outputDeviceSelect">
             <option value="">跟随系统默认扬声器（本机直接试听测试）</option>
           </select>
@@ -330,7 +346,7 @@
         </div>
 
         <div class="card-actions">
-          <button id="saveAudioBtn" class="btn btn-primary">💾 保存声卡与时长设置</button>
+          <button id="saveAudioBtn" class="btn btn-primary">💾 保存 Phone Link 与声卡设置</button>
         </div>
       </section>
 

@@ -13,6 +13,7 @@ import {
 import {
   analyzeWavBuffer,
   computeSuggestedLine1Range,
+  readWavDurationSec,
   sliceWavFile,
   type SilenceGap,
   type VoiceTalkerLine,
@@ -98,27 +99,44 @@ function sleep(ms: number): Promise<void> {
 }
 
 async function sendLine(term: pty.IPty, text: string): Promise<void> {
-  if (text.length > 0) {
-    term.write(text);
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (normalized.length > 0) {
+    term.write(normalized);
     await sleep(150);
   }
   term.write('\r');
 }
 
 export function ensureAudioBridgeExe(repoRoot: string): string {
-  const exePath = path.join(repoRoot, 'runtime', 'bin', 'audio-bridge', 'AudioBridge.exe');
-  if (!fs.existsSync(exePath)) {
+  const outDir = path.join(repoRoot, 'runtime', 'bin', 'audio-bridge');
+  const exePath = path.join(outDir, 'AudioBridge.exe');
+  const srcDir = path.join(repoRoot, 'tools', 'audio-bridge');
+  const csprojPath = path.join(srcDir, 'AudioBridge.csproj');
+
+  let needsBuild = !fs.existsSync(exePath);
+  if (!needsBuild) {
+    try {
+      const exeMtime = fs.statSync(exePath).mtimeMs;
+      let srcMtime = fs.existsSync(csprojPath) ? fs.statSync(csprojPath).mtimeMs : 0;
+      if (fs.existsSync(srcDir)) {
+        for (const f of fs.readdirSync(srcDir)) {
+          if (f.endsWith('.cs')) {
+            srcMtime = Math.max(srcMtime, fs.statSync(path.join(srcDir, f)).mtimeMs);
+          }
+        }
+      }
+      if (srcMtime > exeMtime) {
+        needsBuild = true;
+      }
+    } catch {
+      // ignore stat check errors
+    }
+  }
+
+  if (needsBuild) {
     execFileSync(
       'dotnet',
-      [
-        'build',
-        path.join(repoRoot, 'tools', 'audio-bridge', 'AudioBridge.csproj'),
-        '-c',
-        'Release',
-        '-o',
-        path.join(repoRoot, 'runtime', 'bin', 'audio-bridge'),
-        '--nologo',
-      ],
+      ['build', csprojPath, '-c', 'Release', '-o', outDir, '--nologo'],
       { stdio: 'ignore' }
     );
   }
@@ -145,6 +163,7 @@ export class GreetingBaker {
   private baking = false;
   private bakeStage = '';
   private cachedModels: ModelOption[] | null = null;
+  private cachedPlaybackDevices: { devices: string[]; fetchedAt: number } | null = null;
 
   constructor(repoRoot: string, runtimeDir: string, workspaceDir: string) {
     this.repoRoot = repoRoot;
@@ -233,8 +252,8 @@ export class GreetingBaker {
     const rawPath = this.ensureRawWavFallback();
     const stat = fs.statSync(wavPath);
     const rawStat = fs.existsSync(rawPath) ? fs.statSync(rawPath) : stat;
-    const durationSec = Math.max(0, Number(((stat.size - 44) / (24000 * 2)).toFixed(2)));
-    const rawDurationSec = Math.max(0, Number(((rawStat.size - 44) / (24000 * 2)).toFixed(2)));
+    const durationSec = readWavDurationSec(wavPath);
+    const rawDurationSec = fs.existsSync(rawPath) ? readWavDurationSec(rawPath) : durationSec;
 
     const meta = this.readMeta();
     const bakedText = meta.greetingText ?? '';
@@ -329,8 +348,7 @@ export class GreetingBaker {
     }
     const rawPath = this.ensureRawWavFallback();
     const rawBuf = fs.readFileSync(rawPath);
-    const curStat = fs.statSync(wavPath);
-    const currentDurationSec = Math.max(0, Number(((curStat.size - 44) / (24000 * 2)).toFixed(2)));
+    const currentDurationSec = readWavDurationSec(wavPath);
 
     const meta = this.readMeta();
     const rawBakedSpeed =
@@ -395,7 +413,7 @@ export class GreetingBaker {
 
     const meta = this.readMeta();
     const rawStat = fs.statSync(rawPath);
-    const rawDur = Math.max(0, Number(((rawStat.size - 44) / (24000 * 2)).toFixed(2)));
+    const rawDur = readWavDurationSec(rawPath);
     const rawBakedSpeed =
       typeof meta.rawBakedSpeed === 'number'
         ? meta.rawBakedSpeed
@@ -584,6 +602,9 @@ export class GreetingBaker {
     });
 
     const recorderDone = new Promise<void>((resolve, reject) => {
+      recorder.on('error', (err) => {
+        reject(new Error(`启动进程级内录失败: ${err.message}`));
+      });
       recorder.on('close', (code) => {
         if (code === 0) {
           resolve();
@@ -776,10 +797,33 @@ export class GreetingBaker {
     }
   }
 
-  public listPlaybackDevices(): string[] {
+  public listPlaybackDevices(forceRefresh = false): string[] {
+    if (
+      !forceRefresh &&
+      this.cachedPlaybackDevices &&
+      Date.now() - this.cachedPlaybackDevices.fetchedAt < 10_000
+    ) {
+      return this.cachedPlaybackDevices.devices;
+    }
     try {
       const exe = ensureAudioBridgeExe(this.repoRoot);
-      const out = execFileSync(exe, ['list-devices'], { encoding: 'utf8' });
+      const out = execFileSync(exe, ['list-devices'], { encoding: 'utf8', timeout: 5000 });
+      const devices = out
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith('['))
+        .map((l) => l.replace(/^\[\d+\]\s*/, '').trim());
+      this.cachedPlaybackDevices = { devices, fetchedAt: Date.now() };
+      return devices;
+    } catch {
+      return this.cachedPlaybackDevices?.devices ?? [];
+    }
+  }
+
+  public listCaptureDevices(): string[] {
+    try {
+      const exe = ensureAudioBridgeExe(this.repoRoot);
+      const out = execFileSync(exe, ['list-capture-devices'], { encoding: 'utf8', timeout: 5000 });
       return out
         .split(/\r?\n/)
         .map((l) => l.trim())

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  ConfigStore,
   DEFAULT_CONFIG,
   MASKED_SECRET,
   maskConfigForClient,
@@ -17,11 +18,20 @@ import {
   analyzeWavBuffer,
   computeSuggestedLine1Range,
   parseWavBuffer,
+  readWavDurationSec,
   sliceWavBuffer,
 } from '../src/agy/wavTools.ts';
 import { CallDatabase, type CallRecord } from '../src/db/store.ts';
 import { formatCallEmail } from '../src/notify/emailNotifier.ts';
-import { assertLoopbackHost } from '../src/server/routes.ts';
+import {
+  assertLoopbackHost,
+  isAllowedLoopbackHostHeader,
+  isAllowedLoopbackOrigin,
+  parseByteRange,
+  resolveSafeStaticPath,
+} from '../src/server/routes.ts';
+import { parsePhoneLinkWatcherEvent } from '../src/triggers/phoneLinkController.ts';
+import { detectVoiceSessionEndReason } from '../src/agy/adapter.ts';
 
 describe('Zero-Hidden-Prompt Config, Models & Voice Personas', () => {
   it('validates user-controlled prompts, voice persona, model, speed, and masked SMTP secret', () => {
@@ -134,6 +144,12 @@ describe('ANSI & Live Voice Telemetry Parser', () => {
     assert.match(clean[1], /我可以帮您转达/);
     assert.equal(clean[2], '就这样吧，我一会用这个手机号加微信。');
   });
+
+  it('preserves leading text when scrolling ASR overlaps across differing punctuation', () => {
+    const merged = compactAsrPartials(['我叫张三，明天上午，九点', '上午九点开会确认一下']);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0], '我叫张三，明天上午，九点开会确认一下');
+  });
 });
 
 describe('SQLite CallDatabase & Full-Context Email Formatting', () => {
@@ -186,11 +202,61 @@ describe('SQLite CallDatabase & Full-Context Email Formatting', () => {
   });
 });
 
-describe('Strict 127.0.0.1 Loopback Enforcement', () => {
+describe('Strict 127.0.0.1 Loopback, Origin, Path & HTTP Range Hardening', () => {
   it('accepts 127.0.0.1 and rejects 0.0.0.0 or external bindings', () => {
     assert.doesNotThrow(() => assertLoopbackHost('127.0.0.1'));
     assert.throws(() => assertLoopbackHost('0.0.0.0'), /安全红线拦截/);
     assert.throws(() => assertLoopbackHost('192.168.1.10'), /安全红线拦截/);
+  });
+
+  it('validates loopback Host and Origin headers against DNS rebinding and CSRF', () => {
+    assert.equal(isAllowedLoopbackHostHeader('127.0.0.1:4321'), true);
+    assert.equal(isAllowedLoopbackHostHeader('localhost:4321'), true);
+    assert.equal(isAllowedLoopbackHostHeader('evil.example.com'), false);
+
+    assert.equal(isAllowedLoopbackOrigin('http://127.0.0.1:4321'), true);
+    assert.equal(isAllowedLoopbackOrigin('http://localhost:4321'), true);
+    assert.equal(isAllowedLoopbackOrigin('https://evil.example.com'), false);
+    assert.equal(isAllowedLoopbackOrigin('not-a-url'), false);
+  });
+
+  it('blocks static path traversal including sibling directory prefix bypass', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gca-static-'));
+    const webDir = path.join(tmpBase, 'web');
+    try {
+      assert.equal(resolveSafeStaticPath(webDir, '/'), path.join(webDir, 'index.html'));
+      assert.equal(resolveSafeStaticPath(webDir, '/app.js'), path.join(webDir, 'app.js'));
+      assert.equal(resolveSafeStaticPath(webDir, '/../runtime/config.json'), null);
+      assert.equal(resolveSafeStaticPath(webDir, '/../web-secret/leak.txt'), null);
+      assert.equal(resolveSafeStaticPath(webDir, '/%E0%A4%A'), null);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('parses HTTP byte ranges including suffix ranges and rejects invalid specs', () => {
+    assert.deepEqual(parseByteRange('bytes=0-99', 1000), { start: 0, end: 99 });
+    assert.deepEqual(parseByteRange('bytes=100-', 1000), { start: 100, end: 999 });
+    assert.deepEqual(parseByteRange('bytes=-200', 1000), { start: 800, end: 999 });
+    assert.equal(parseByteRange('bytes=1000-1200', 1000), null);
+    assert.equal(parseByteRange('bytes=abc-def', 1000), null);
+    assert.equal(parseByteRange('items=0-5', 1000), null);
+  });
+
+  it('backs up corrupted config.json instead of silently losing it', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gca-cfg-'));
+    try {
+      fs.writeFileSync(path.join(tmpDir, 'config.json'), '{broken json', 'utf8');
+      const store = new ConfigStore(tmpDir);
+      assert.equal(store.get().model, DEFAULT_CONFIG.model);
+      const backups = fs.readdirSync(tmpDir).filter((f) => f.startsWith('config.json.corrupted.'));
+      assert.equal(backups.length, 1);
+
+      store.update({ ackKeyword: '收到' });
+      assert.equal(store.get().ackKeyword, '收到');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -260,5 +326,62 @@ describe('WAV Utterance Boundary Detection & Non-Destructive Slicing', () => {
       Math.abs(parsedStretched.durationSec - rawSpan / 1.25) < 0.12,
       `Expected ~${(rawSpan / 1.25).toFixed(2)}s at 1.25x, got ${parsedStretched.durationSec}s`
     );
+
+    // Verify header-based WAV duration reading on disk
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gca-wav-'));
+    try {
+      const wavPath = path.join(tmpDir, 'sample.wav');
+      fs.writeFileSync(wavPath, sliced);
+      assert.ok(Math.abs(readWavDurationSec(wavPath) - rawSpan) < 0.05);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Phone Link UIA3 Watcher Event Parsing & Config Clamping', () => {
+  it('parses valid watcher JSON lines and ignores noise', () => {
+    const ring = parsePhoneLinkWatcherEvent(
+      '{"event":"incoming_ring","caller":"王主任","sender":"Calls","acceptLabel":"Accept on PC"}'
+    );
+    assert.deepEqual(ring, {
+      event: 'incoming_ring',
+      caller: '王主任',
+      sender: 'Calls',
+      acceptLabel: 'Accept on PC',
+    });
+
+    const active = parsePhoneLinkWatcherEvent(
+      '{"event":"call_active","caller":"王主任","mode":"Call on PC"}'
+    );
+    assert.deepEqual(active, {
+      event: 'call_active',
+      caller: '王主任',
+      mode: 'Call on PC',
+    });
+
+    assert.equal(parsePhoneLinkWatcherEvent('not json'), null);
+    assert.equal(parsePhoneLinkWatcherEvent('{"foo":"bar"}'), null);
+  });
+
+  it('clamps autoAnswerDelaySeconds safely within [0.5, 10]', () => {
+    const low = sanitizeConfig({ autoAnswerDelaySeconds: 0.1 }, DEFAULT_CONFIG);
+    assert.equal(low.autoAnswerDelaySeconds, 0.5);
+    const high = sanitizeConfig({ autoAnswerDelaySeconds: 99 }, DEFAULT_CONFIG);
+    assert.equal(high.autoAnswerDelaySeconds, 10);
+    const disabled = sanitizeConfig({ phoneLinkEnabled: false }, DEFAULT_CONFIG);
+    assert.equal(disabled.phoneLinkEnabled, false);
+  });
+
+  it('detects autonomous agy voice_session_end (hang_up_tool) after voice_session_start', () => {
+    const activeLog =
+      'I1206 13:37:37 [voice-rap] event voice_session_start map[end_reason:in_progress voice:Fola]\n';
+    assert.equal(detectVoiceSessionEndReason(activeLog), null);
+
+    const endedLog =
+      activeLog +
+      'I1206 13:38:36 [voice-rap] event voice_tool_call map[outcome:ok tool:hang_up]\n' +
+      'I1206 13:38:38 [voice-rap] event voice_session_end map[duration_ms:63769 end_reason:hang_up_tool voice:Fola]\n';
+    assert.equal(detectVoiceSessionEndReason(endedLog), 'hang_up_tool');
   });
 });
