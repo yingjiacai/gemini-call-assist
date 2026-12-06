@@ -116,7 +116,7 @@
 
 | 配置项（`runtime/config.json` 字段） | 推荐值 | 说明 |
 | :--- | :--- | :--- |
-| **开场白播放设备** (`greetingPlaybackDevice`) | **`Voicemeeter AUX Input (VB-Audio`** | ⚠️ **务必显式选中此项，不要留空（跟随系统默认）！** 否则系统默认是 `Voicemeeter Input`（走 `B1`），开场白会播给 AI 自己听，电话那头听不到！ |
+| **开场白 WAV 播放目标声卡** (`virtualOutputDevice`) | **`Voicemeeter AUX Input (VB-Audio`** | ⚠️ **务必显式选中此项，不要留空（跟随系统默认）！** 否则系统默认是 `Voicemeeter Input`（走 `B1`），开场白会播给 AI 自己听，电话那头听不到！ |
 | **启用 `/voice duplex on` 全双工打断** (`fullDuplex`) | **勾选 (`true`)** | 双虚拟通道完全隔离后无回声干扰，可放心开启真全双工随时打断 |
 | **启用 Phone Link UIA3 自动接听** (`phoneLinkEnabled`) | **勾选 (`true`)** | 仅在右上角总开关处于 `ARMED` 时生效；`OFF` 时绝不干预 |
 | **来电响铃延时接听（秒）** (`autoAnswerDelaySeconds`) | **`2`** | 响铃 2 秒后自动点击 `Accept on PC`，再等待约 350ms 蓝牙 HFP SCO 稳定后播开场白 |
@@ -140,7 +140,7 @@
 4. **`agy.exe` 不出声时不在音量合成器里**  
    Windows 音量合成器只展示「当前或近期有活跃音频流」的应用，所以必须先跑一次模拟来电把 `agy.exe` 唤出音频会话，才能在界面里锁定它的输入/输出。
 5. **开场白 `AudioBridge.exe` 若留空设备，会跟着系统默认跑进错通道**  
-   由于系统默认播放设备已经让给了 `Voicemeeter Input`（通道 A，流向 AI 麦克风 `B1`），而开场白必须发给电话那头（通道 B，`AUX -> B2`），因此 Web 控制台里的「开场白播放设备」绝对不能选「跟随默认」，必须显式锁死为 `Voicemeeter AUX Input`。
+   由于系统默认播放设备已经让给了 `Voicemeeter Input`（通道 A，流向 AI 麦克风 `B1`），而开场白必须发给电话那头（通道 B，`AUX -> B2`），因此 Web 控制台里的「开场白 WAV 播放目标声卡（`virtualOutputDevice`）」绝对不能选「跟随默认」，必须显式锁死为 `Voicemeeter AUX Input`。
 
 ---
 
