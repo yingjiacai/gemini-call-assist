@@ -1,5 +1,9 @@
 # `gemini-call-assist`
 
+> [!WARNING]
+> **项目已过时并停止开发（Deprecated / Archived · 2026-12-20）**  
+> 本仓库仅作技术归档留存，不再继续维护。停更原因与后续替代方向（新版 `agy.exe` 或 `codex-skydive`）详见 **[DEPRECATED.md](./DEPRECATED.md)**。
+
 一套**个人自用优先**的 Windows 11 原生 **Gemini 实时语音电话代接工具**。  
 复用本机已登录的 **Antigravity CLI (`agy.exe`) 原生 `/voice live`（Gemini Live 全双工语音）**，在来电接通瞬间通过同音色预录开场白实现**零冷场应答**，随后无缝切入全双工对话记录留言，挂断后自动结构化落盘并通过单向 SMTP 将摘要与完整双边对话上下文发至邮箱。
 
