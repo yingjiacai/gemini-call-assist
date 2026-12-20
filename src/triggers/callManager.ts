@@ -13,6 +13,10 @@ import { compactAsrPartials, type LiveVoiceState } from '../agy/ansiParser.ts';
 import { PowerGuard } from './powerGuard.ts';
 import type { ExternalCallTriggerHooks, PhoneLinkStatus } from './types.ts';
 import { sendCallSummaryEmail } from '../notify/emailNotifier.ts';
+import {
+  AudioEngineController,
+  type AudioEngineSnapshot,
+} from '../audio/audioEngineController.ts';
 
 export type AssistantSystemState = 'OFF' | 'ARMED' | 'IN_CALL' | 'SUMMARIZING';
 
@@ -38,6 +42,7 @@ export interface SystemSnapshot {
   };
   powerGuardActive: boolean;
   phoneLink: PhoneLinkStatus;
+  audioEngine: AudioEngineSnapshot;
   greeting: GreetingStatus;
   activeCall: LiveCallSnapshot | null;
 }
@@ -45,6 +50,7 @@ export interface SystemSnapshot {
 export class CallManager {
   private readonly configStore: ConfigStore;
   private readonly db: CallDatabase;
+  private readonly audioEngine: AudioEngineController;
   private readonly baker: GreetingBaker;
   private readonly warmPool: AgyWarmPool;
   private readonly powerGuard: PowerGuard;
@@ -80,10 +86,31 @@ export class CallManager {
 
     const audioBridgeExe = path.join(params.runtimeDir, 'bin', 'audio-bridge', 'AudioBridge.exe');
     this.powerGuard = new PowerGuard(audioBridgeExe);
-    this.baker = new GreetingBaker(params.repoRoot, params.runtimeDir, params.workspaceDir);
-    this.warmPool = new AgyWarmPool(params.repoRoot, params.workspaceDir, cfg, () =>
-      this.emitStatus()
+    this.audioEngine = new AudioEngineController({
+      repoRoot: params.repoRoot,
+      runtimeDir: params.runtimeDir,
+      initialConfig: cfg.audioRouting,
+      callbacks: {
+        onStatusChanged: () => this.emitStatus(),
+        onLevels: (levels) => this.broadcast('audio_levels', levels),
+      },
+    });
+
+    this.baker = new GreetingBaker(
+      params.repoRoot,
+      params.runtimeDir,
+      params.workspaceDir,
+      this.audioEngine
     );
+    this.warmPool = new AgyWarmPool(
+      params.repoRoot,
+      params.workspaceDir,
+      cfg,
+      () => this.emitStatus(),
+      this.audioEngine
+    );
+
+    this.audioEngine.start();
   }
 
   public getState(): AssistantSystemState {
@@ -114,6 +141,7 @@ export class CallManager {
       warmPool: this.warmPool.getStatus(),
       powerGuardActive: this.powerGuard.isActive(),
       phoneLink,
+      audioEngine: this.audioEngine.getStatus(),
       greeting: this.baker.getStatus(cfg),
       activeCall: this.activeCallSnapshot ? structuredClone(this.activeCallSnapshot) : null,
     };
@@ -123,9 +151,14 @@ export class CallManager {
     return this.baker;
   }
 
+  public getAudioEngine(): AudioEngineController {
+    return this.audioEngine;
+  }
+
   public onConfigUpdated(cfg: AppConfig): void {
     syncIsolatedWorkspace(this.workspaceDir, cfg.workspaceAgentsMd);
     this.warmPool.updateConfig(cfg);
+    void this.audioEngine.updateConfig(cfg.audioRouting).catch(() => {});
     this.triggerHooks.onConfigUpdated?.({
       phoneLinkEnabled: cfg.phoneLinkEnabled,
       autoAnswerDelaySeconds: cfg.autoAnswerDelaySeconds,
@@ -138,21 +171,53 @@ export class CallManager {
       throw new Error('当前正在通话或归档中，请先挂断当前通话再切换总开关');
     }
 
+    const cfg = this.configStore.get();
     if (armed) {
-      const cfg = this.configStore.get();
       syncIsolatedWorkspace(this.workspaceDir, cfg.workspaceAgentsMd);
       this.state = 'ARMED';
       this.powerGuard.acquire();
       this.warmPool.setArmed(true);
+      if (cfg.audioRouting.enabled && cfg.audioRouting.takeoverPolicy === 'when_armed') {
+        void this.audioEngine.takeoverDefaultsForPhone().catch((err: unknown) => {
+          console.warn(
+            '⚠️ [CallManager] ARMED 自动接管默认声卡失败:',
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+      }
     } else {
       this.state = 'OFF';
       this.warmPool.setArmed(false);
       this.powerGuard.release();
+      if (this.audioEngine.getStatus().defaultsTakenOver) {
+        void this.audioEngine.restoreDefaults().catch(() => {});
+      }
     }
 
     this.triggerHooks.onSystemStateChanged?.(this.state);
     this.emitStatus();
     return this.getSnapshot();
+  }
+
+  public async prepareForExternalCallAnswer(_callerDisplay: string): Promise<void> {
+    const cfg = this.configStore.get();
+    if (
+      cfg.audioRouting.enabled &&
+      (cfg.audioRouting.takeoverPolicy === 'on_call' || cfg.audioRouting.takeoverPolicy === 'when_armed')
+    ) {
+      await this.audioEngine.takeoverDefaultsForPhone();
+    }
+  }
+
+  public async abortExternalCallAnswer(): Promise<void> {
+    const cfg = this.configStore.get();
+    if (
+      this.state !== 'IN_CALL' &&
+      this.audioEngine.getStatus().defaultsTakenOver &&
+      cfg.audioRouting.takeoverPolicy === 'on_call'
+    ) {
+      await this.audioEngine.restoreDefaults();
+    }
   }
 
   public async bakeGreeting(): Promise<GreetingStatus> {
@@ -231,7 +296,11 @@ export class CallManager {
     return updated;
   }
 
-  public async startIncomingCall(callerDisplay: string, allowWhenOff = false): Promise<void> {
+  public async startIncomingCall(
+    callerDisplay: string,
+    allowWhenOff = false,
+    callMode: 'phone' | 'simulation' = allowWhenOff ? 'simulation' : 'phone'
+  ): Promise<void> {
     if (this.state === 'IN_CALL' || this.state === 'SUMMARIZING') {
       throw new Error('已有正在进行的通话');
     }
@@ -289,6 +358,8 @@ export class CallManager {
         callerDisplay: cleanCaller,
         inst,
         cfg,
+        callMode,
+        audioEngine: this.audioEngine,
         repoRoot: this.warmPool.getRepoRoot(),
         workspaceDir: this.workspaceDir,
         greetingWavPath: this.baker.getWavPath(),
@@ -374,6 +445,13 @@ export class CallManager {
       if (wasArmed) {
         this.warmPool.triggerReplenishIfArmed();
       }
+      await this.audioEngine.stopCallRoute().catch(() => {});
+      if (
+        this.audioEngine.getStatus().defaultsTakenOver &&
+        (cfg.audioRouting.takeoverPolicy === 'on_call' || !wasArmed)
+      ) {
+        await this.audioEngine.restoreDefaults().catch(() => {});
+      }
       this.emitStatus();
       throw err;
     }
@@ -449,6 +527,14 @@ export class CallManager {
         }
         return record;
       } finally {
+        await this.audioEngine.stopCallRoute().catch(() => {});
+        const cfgNow = this.configStore.get();
+        if (
+          this.audioEngine.getStatus().defaultsTakenOver &&
+          (cfgNow.audioRouting.takeoverPolicy === 'on_call' || !returnArmed)
+        ) {
+          await this.audioEngine.restoreDefaults().catch(() => {});
+        }
         this.activeSession = null;
         this.activeCallSnapshot = null;
         this.hangupPromise = null;
@@ -472,6 +558,7 @@ export class CallManager {
       this.activeSession = null;
     }
     this.warmPool.shutdown();
+    this.audioEngine.shutdown();
     this.powerGuard.release();
   }
 

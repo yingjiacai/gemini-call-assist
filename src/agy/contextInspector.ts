@@ -54,34 +54,112 @@ export function extractConversationIdFromLog(logPath: string): string | null {
   return null;
 }
 
-export function isPlannerTurnDone(conversationId: string, minStepIndex = 1): boolean {
+export function getLatestPlannerResponse(
+  conversationId: string,
+  minStepIndex = 1
+): PlannerTranscriptStep | null {
+  if (!/^[0-9a-f-]{36}$/i.test(conversationId)) {
+    return null;
+  }
   const dir = getAgyCliDataDir();
   const jsonlPath = path.join(dir, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
   if (!fs.existsSync(jsonlPath)) {
-    return false;
+    return null;
   }
+  let latest: PlannerTranscriptStep | null = null;
   try {
     const raw = fs.readFileSync(jsonlPath, 'utf8');
     for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const obj = JSON.parse(line) as {
-        step_index?: number;
-        type?: string;
-        status?: string;
-      };
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
       if (
         typeof obj.step_index === 'number' &&
         obj.step_index >= minStepIndex &&
         obj.type === 'PLANNER_RESPONSE' &&
         obj.status === 'DONE'
       ) {
-        return true;
+        latest = {
+          stepIndex: obj.step_index,
+          source: String(obj.source ?? ''),
+          type: String(obj.type ?? ''),
+          status: String(obj.status ?? ''),
+          createdAt: String(obj.created_at ?? ''),
+          model: typeof obj.model === 'string' ? obj.model : undefined,
+          inputTokens: typeof obj.input_tokens === 'number' ? obj.input_tokens : undefined,
+          cacheReadTokens:
+            typeof obj.cache_read_tokens === 'number' ? obj.cache_read_tokens : undefined,
+          outputTokens: typeof obj.output_tokens === 'number' ? obj.output_tokens : undefined,
+          thinking: typeof obj.thinking === 'string' ? obj.thinking : undefined,
+          content: typeof obj.content === 'string' ? obj.content : undefined,
+          toolCalls: Array.isArray(obj.tool_calls) ? obj.tool_calls : undefined,
+        };
       }
     }
   } catch {
     // ignore partial line write
   }
-  return false;
+  return latest;
+}
+
+export function isPlannerTurnDone(conversationId: string, minStepIndex = 1): boolean {
+  return getLatestPlannerResponse(conversationId, minStepIndex) !== null;
+}
+
+export function readVoiceChatSessions(conversationId: string): VoiceChatSession[] {
+  if (!/^[0-9a-f-]{36}$/i.test(conversationId)) {
+    return [];
+  }
+  const voiceChatPath = path.join(getAgyCliDataDir(), 'voice_chats', `${conversationId}.json`);
+  if (!fs.existsSync(voiceChatPath)) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(voiceChatPath, 'utf8')) as {
+      chats?: Array<{
+        startedAt?: string;
+        stoppedAt?: string;
+        summary?: string;
+        lines?: VoiceTalkerLine[];
+      }>;
+    };
+    if (!Array.isArray(parsed.chats)) {
+      return [];
+    }
+    return parsed.chats.map((c) => ({
+      startedAt: c.startedAt ?? '',
+      stoppedAt: c.stoppedAt ?? '',
+      summary: c.summary,
+      lines: Array.isArray(c.lines) ? c.lines : [],
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Scans an agy CLI session log starting at `fromIndex` for a fatal turn executor error
+ * (e.g. HTTP 429 RESOURCE_EXHAUSTED or transport failure) and returns a concise summary.
+ */
+export function detectExecutorErrorInLog(logContent: string, fromIndex = 0): string | null {
+  const slice = fromIndex > 0 ? logContent.slice(fromIndex) : logContent;
+  const matches = [...slice.matchAll(/agent executor error:\s*([^\r\n]+)/gi)];
+  if (matches.length === 0) {
+    return null;
+  }
+  const rawErr = matches[matches.length - 1][1].trim();
+  if (/ResourceExhausted|HTTP\s*429|RESOURCE_EXHAUSTED/i.test(rawErr)) {
+    const resetMatch = rawErr.match(/Resets in\s+([0-9hms]+)/i);
+    return resetMatch
+      ? `HTTP 429 模型配额已达上限（约 ${resetMatch[1]} 后重置）`
+      : 'HTTP 429 模型配额已达上限';
+  }
+  return rawErr.length > 140 ? `${rawErr.slice(0, 140)}…` : rawErr;
 }
 
 export function readRealAgyContext(conversationId: string): RealAgyContext | null {

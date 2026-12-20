@@ -13,7 +13,13 @@ import {
   sanitizeConfig,
 } from '../src/config/schema.ts';
 import { syncIsolatedWorkspace } from '../src/config/rulesGenerator.ts';
-import { compactAsrPartials, parseLiveTelemetry, stripAnsi } from '../src/agy/ansiParser.ts';
+import {
+  compactAsrPartials,
+  parseLiveTelemetry,
+  stripAnsi,
+  TerminalScreen,
+} from '../src/agy/ansiParser.ts';
+import { detectExecutorErrorInLog } from '../src/agy/contextInspector.ts';
 import {
   analyzeWavBuffer,
   computeSuggestedLine1Range,
@@ -31,7 +37,17 @@ import {
   resolveSafeStaticPath,
 } from '../src/server/routes.ts';
 import { parsePhoneLinkWatcherEvent } from '../src/triggers/phoneLinkController.ts';
-import { detectVoiceSessionEndReason } from '../src/agy/adapter.ts';
+import {
+  buildFallbackCallRecord,
+  detectVoiceSessionEndReason,
+  formatVoiceChatForArchiveFallback,
+} from '../src/agy/adapter.ts';
+import {
+  parseAudioEngineLine,
+  recommendAudioEndpoints,
+  resolveEffectiveEndpoints,
+  type AudioEndpointInfo,
+} from '../src/audio/audioEngineController.ts';
 
 describe('Zero-Hidden-Prompt Config, Models & Voice Personas', () => {
   it('validates user-controlled prompts, voice persona, model, speed, and masked SMTP secret', () => {
@@ -149,6 +165,107 @@ describe('ANSI & Live Voice Telemetry Parser', () => {
     const merged = compactAsrPartials(['我叫张三，明天上午，九点', '上午九点开会确认一下']);
     assert.equal(merged.length, 1);
     assert.equal(merged[0], '我叫张三，明天上午，九点开会确认一下');
+  });
+
+  it('reconstructs incremental ConPTY cursor-diff ASR updates and chunk-split ANSI via TerminalScreen', () => {
+    const screen = new TerminalScreen(140, 36);
+    // Initial draw on row 35: "● Live 00:30 · listening · You: 那就 · f6 mute · esc hang up"
+    // Columns (1-based): 1..32 prefix (32 cols) + "那就" (4 cols -> 33..36) -> col 37 is after "那就"
+    screen.write(
+      '\x1b[35;1H\x1b[32m● Live 00:30\x1b[0m · listening · You: 那就 · f6 mute · esc hang up\x1b[K'
+    );
+    const tel1 = parseLiveTelemetry(screen.getText());
+    assert.equal(tel1.voiceState, 'listening');
+    assert.equal(tel1.callerAsr, '那就');
+
+    // ConPTY incremental diff: updates ONLY after "那就" (col 37) without re-sending "You:",
+    // and splits the CSI sequence across two PTY chunks!
+    screen.write('\x1b[35;');
+    screen.write('37H是如果她有时间的时候 · f6 mute · esc hang up\x1b[K');
+    const tel2 = parseLiveTelemetry(screen.getText());
+    assert.equal(tel2.voiceState, 'listening');
+    assert.equal(tel2.callerAsr, '那就是如果她有时间的时候');
+
+    // In-place overwrite on same row should replace instead of doubling text
+    screen.write('\x1b[35;33H你好。你好, 我打的是 · f6 mute · esc hang up\x1b[K');
+    const tel3 = parseLiveTelemetry(screen.getText());
+    assert.equal(tel3.callerAsr, '你好。你好, 我打的是');
+  });
+});
+
+describe('Agy Executor Error Detection & Voice-Chat Fallback Archiving', () => {
+  it('detects executor errors strictly after the given log offset', () => {
+    const preArchiveLog =
+      'I1216 15:40:00 [voice-rap] event voice_handoff\n' +
+      'E1216 15:40:01 errorreport.go:271] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 167h36m10s.\n';
+    const offset = preArchiveLog.length;
+
+    // Earlier handoff error before offset must NOT trigger archive failure
+    assert.equal(detectExecutorErrorInLog(preArchiveLog, offset), null);
+
+    // New error appended during archive turn MUST be caught with reset time
+    const fullLog =
+      preArchiveLog +
+      'I1216 15:40:18 input_loop.go:145] HandleUserInput called\n' +
+      'E1216 15:40:19 errorreport.go:271] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 167h35m52s.\n';
+    const err = detectExecutorErrorInLog(fullLog, offset);
+    assert.ok(err && err.includes('HTTP 429') && err.includes('167h35m52s'));
+  });
+
+  it('recovers full bidirectional transcript from voice_chats when AI archiving fails and TUI ASR is truncated', () => {
+    const voiceChats = [
+      {
+        startedAt: '2026-12-16T07:39:23.822Z',
+        stoppedAt: '2026-12-16T07:40:16.977Z',
+        summary: 'Recorded the user request to schedule a meeting.',
+        lines: [
+          { role: 'ROLE_USER', text: 'Oh, 那我们什么时候见面呢?', time: '2026-12-16T07:39:43Z' },
+          {
+            role: 'ROLE_VOICE',
+            text: '她现在正在忙，我会帮您记录下这个请求。',
+            time: '2026-12-16T07:39:43Z',
+          },
+          {
+            role: 'ROLE_USER',
+            text: '那就是如果她有时间的时候，让我们安排一下见面时间可以吗?',
+            time: '2026-12-16T07:39:59Z',
+          },
+          { role: 'ROLE_HANDOFF', text: '', time: '2026-12-16T07:40:00Z' },
+          { role: 'ROLE_USER', text: '好的, 尽量。', time: '2026-12-16T07:40:07Z' },
+          { role: 'ROLE_VOICE', text: '好的，我会转告给她。', time: '2026-12-16T07:40:08Z' },
+        ],
+      },
+    ];
+
+    const fallbackPromptSnippet = formatVoiceChatForArchiveFallback(voiceChats, ['那就']);
+    assert.match(fallbackPromptSnippet, /什么时候见面/);
+    assert.match(fallbackPromptSnippet, /好的, 尽量/);
+
+    const rec = buildFallbackCallRecord({
+      callId: 'call-2026-12-16T07-39-23-616Z',
+      createdAt: '2026-12-16T07:39:23.621Z',
+      durationSec: 53,
+      callerDisplay: '185 1506 6246',
+      greetingText: '您好，您拨打的是机主电话，推荐加微信联系。',
+      rawAsrSnippets: ['那就'],
+      voiceChats,
+      failureReason: 'HTTP 429 模型配额已达上限',
+      emailStatus: 'skipped',
+    });
+
+    assert.equal(rec.transcript.length, 6); // 1 greeting + 5 non-empty lines (ROLE_HANDOFF skipped)
+    assert.equal(rec.transcript[1].speaker, 'caller');
+    assert.equal(rec.transcript[1].text, 'Oh, 那我们什么时候见面呢?');
+    assert.equal(rec.transcript[2].speaker, 'assistant');
+    assert.deepEqual(rec.rawAsrSnippets, [
+      'Oh, 那我们什么时候见面呢?',
+      '那就是如果她有时间的时候，让我们安排一下见面时间可以吗?',
+      '好的, 尽量。',
+    ]);
+    assert.equal(rec.wechatGuided, true);
+    assert.match(rec.summary, /什么时候见面/);
+    assert.match(rec.details, /HTTP 429/);
+    assert.match(rec.details, /原始语音记录自动还原完整对话/);
   });
 });
 
@@ -383,5 +500,124 @@ describe('Phone Link UIA3 Watcher Event Parsing & Config Clamping', () => {
       'I1206 13:38:36 [voice-rap] event voice_tool_call map[outcome:ok tool:hang_up]\n' +
       'I1206 13:38:38 [voice-rap] event voice_session_end map[duration_ms:63769 end_reason:hang_up_tool voice:Fola]\n';
     assert.equal(detectVoiceSessionEndReason(endedLog), 'hang_up_tool');
+  });
+});
+
+describe('Built-In WASAPI AudioEngine Protocol, Config & Endpoint Auto-Detection', () => {
+  it('sanitizes AudioRoutingConfig defaults and clamps monitorVolume safely', () => {
+    const cfg = sanitizeConfig(
+      {
+        audioRouting: {
+          enabled: true,
+          takeoverPolicy: 'when_armed',
+          autoBindAgy: true,
+          downlinkSourceMode: 'endpoint_loopback',
+          silentSinkId: ' {0.0.0.00000000}.{abc} ',
+          aiMicRenderId: '',
+          aiMicCaptureId: '',
+          phoneMicRenderId: '',
+          phoneMicCaptureId: '',
+          monitorRenderId: '',
+          simCaptureId: '',
+          monitorEnabled: true,
+          monitorVolume: 9.9,
+          monitorIncludeCaller: true,
+          monitorIncludeAi: false,
+        },
+      },
+      DEFAULT_CONFIG
+    );
+    assert.equal(cfg.audioRouting.takeoverPolicy, 'when_armed');
+    assert.equal(cfg.audioRouting.downlinkSourceMode, 'endpoint_loopback');
+    assert.equal(cfg.audioRouting.silentSinkId, '{0.0.0.00000000}.{abc}');
+    assert.equal(cfg.audioRouting.monitorVolume, 1.5);
+    assert.equal(cfg.audioRouting.monitorIncludeAi, false);
+
+    // Backwards compatibility: missing audioRouting inherits safe defaults
+    const legacy = sanitizeConfig({ model: 'gemini-4-neon-low' }, DEFAULT_CONFIG);
+    assert.equal(legacy.audioRouting.enabled, true);
+    assert.equal(legacy.audioRouting.takeoverPolicy, 'on_call');
+    assert.equal(legacy.audioRouting.autoBindAgy, true);
+  });
+
+  it('parses AudioEngine JSON-RPC responses and events including UTF-8 BOM', () => {
+    const ready = parseAudioEngineLine('\uFEFF{"event":"ready","pid":1234,"btagPid":2692}');
+    assert.deepEqual(ready, {
+      kind: 'event',
+      msg: { event: 'ready', pid: 1234, btagPid: 2692 },
+    });
+
+    const rpcOk = parseAudioEngineLine('{"id":"r1","ok":true,"data":{"loaded":true}}');
+    assert.deepEqual(rpcOk, {
+      kind: 'response',
+      msg: { id: 'r1', ok: true, data: { loaded: true } },
+    });
+
+    const rpcErr = parseAudioEngineLine('{"id":"r2","ok":false,"error":"not found"}');
+    assert.deepEqual(rpcErr, {
+      kind: 'response',
+      msg: { id: 'r2', ok: false, error: 'not found' },
+    });
+
+    assert.equal(parseAudioEngineLine('not json'), null);
+    assert.equal(parseAudioEngineLine('{"foo":1}'), null);
+  });
+
+  it('prioritizes CallAssist self-contained driver endpoints over transitional virtual cables', () => {
+    const ep = (partial: Partial<AudioEndpointInfo> & { id: string; name: string; flow: 'render' | 'capture' }): AudioEndpointInfo => ({
+      isDefault: false,
+      isDefaultComm: false,
+      isVirtual: false,
+      isBluetooth: false,
+      isCallAssist: false,
+      ...partial,
+    });
+
+    const render: AudioEndpointInfo[] = [
+      ep({ id: '{r-bt}', name: '扬声器 (BT Speaker)', flow: 'render', isDefault: true, isBluetooth: true }),
+      ep({ id: '{r-spdif}', name: 'Realtek Digital Output (Realtek(R) Audio)', flow: 'render' }),
+      ep({ id: '{r-usb}', name: '扬声器 (USB DAC)', flow: 'render' }),
+      ep({ id: '{r-vm1}', name: 'Voicemeeter Input (VB-Audio Voicemeeter VAIO)', flow: 'render', isVirtual: true }),
+      ep({ id: '{r-vm2}', name: 'Voicemeeter AUX Input (VB-Audio Voicemeeter VAIO)', flow: 'render', isVirtual: true }),
+      ep({ id: '{r-ca-sink}', name: 'CallAssist Silent Sink', flow: 'render', isVirtual: true, isCallAssist: true }),
+      ep({ id: '{r-ca-ai}', name: 'CallAssist AI Mic Render', flow: 'render', isVirtual: true, isCallAssist: true }),
+      ep({ id: '{r-ca-ph}', name: 'CallAssist Phone Mic Render', flow: 'render', isVirtual: true, isCallAssist: true }),
+    ];
+    const capture: AudioEndpointInfo[] = [
+      ep({ id: '{c-usb}', name: '麦克风 (USB Mic)', flow: 'capture', isDefault: true }),
+      ep({ id: '{c-vm1}', name: 'Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)', flow: 'capture', isVirtual: true }),
+      ep({ id: '{c-vm2}', name: 'Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)', flow: 'capture', isVirtual: true }),
+      ep({ id: '{c-ca-ai}', name: 'CallAssist AI Mic Capture', flow: 'capture', isVirtual: true, isCallAssist: true }),
+      ep({ id: '{c-ca-ph}', name: 'CallAssist Phone Mic Capture', flow: 'capture', isVirtual: true, isCallAssist: true }),
+    ];
+
+    const rec = recommendAudioEndpoints(render, capture);
+    assert.equal(rec.driverTier, 'callassist');
+    assert.equal(rec.readyForPhoneRoute, true);
+    assert.equal(rec.silentSinkId, '{r-ca-sink}');
+    assert.equal(rec.aiMicRenderId, '{r-ca-ai}');
+    assert.equal(rec.aiMicCaptureId, '{c-ca-ai}');
+    assert.equal(rec.phoneMicRenderId, '{r-ca-ph}');
+    assert.equal(rec.phoneMicCaptureId, '{c-ca-ph}');
+    assert.equal(rec.monitorRenderId, '{r-usb}'); // prefers non-Bluetooth physical speaker
+    assert.equal(rec.simCaptureId, '{c-usb}');
+
+    // Without CallAssist endpoints, falls back cleanly to transitional VoiceMeeter endpoints
+    const recVm = recommendAudioEndpoints(
+      render.filter((d) => !d.isCallAssist),
+      capture.filter((d) => !d.isCallAssist)
+    );
+    assert.equal(recVm.driverTier, 'voicemeeter');
+    assert.equal(recVm.readyForPhoneRoute, true);
+    assert.equal(recVm.aiMicRenderId, '{r-vm1}');
+    assert.equal(recVm.phoneMicCaptureId, '{c-vm2}');
+
+    // Offline explicit GUID gracefully falls back to auto-detected recommendation
+    const eff = resolveEffectiveEndpoints(
+      { ...DEFAULT_CONFIG.audioRouting, silentSinkId: '{r-offline-guid}', monitorRenderId: '{r-bt}' },
+      { render, capture, btagPid: 100, defaultsTakenOver: false, savedDefaults: null, fetchedAt: Date.now() }
+    );
+    assert.equal(eff.silentSinkId, '{r-ca-sink}');
+    assert.equal(eff.monitorRenderId, '{r-bt}');
   });
 });

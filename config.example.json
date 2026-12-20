@@ -11,6 +11,23 @@
   "archivePromptTemplate": "通话已挂断（来电显示：{{caller}}，callId：{{callId}}，时间：{{timestamp}}）。\n底层实时语音识别片段参考（若空可忽略）：{{asrFallback}}\n\n请不要输出寒暄，直接将刚才整通电话（包含已向对方播放的开场白「{{greetingText}}」及后续双方对话）整理为合法的 UTF-8 JSON 写入文件 {{jsonPath}}，严格包含以下字段：\n{\n  \"callId\": \"{{callId}}\",\n  \"timestamp\": \"{{timestamp}}\",\n  \"callerDisplay\": \"{{caller}}\",\n  \"callerName\": \"对话中得知的称呼，未知填 未知\",\n  \"identity\": \"朋友 | 同事 | 家属 | 医院 | 快递外卖 | 推销 | 其他 | 未知\",\n  \"urgency\": \"high | medium | low\",\n  \"summary\": \"一句话核心来意摘要\",\n  \"details\": \"详细留言要点与待办事项\",\n  \"callerContact\": \"对方在电话中留下的微信号或回电号码，未留则填空字符串\",\n  \"wechatGuided\": false,\n  \"transcript\": [\n    { \"speaker\": \"assistant\", \"text\": \"（预播开场白）...\" },\n    { \"speaker\": \"caller\", \"text\": \"对方说的话\" }\n  ]\n}\n写完文件后仅回复：ARCHIVE_DONE: {{jsonPath}}",
   "maxCallDurationSeconds": 180,
   "virtualOutputDevice": "",
+  "audioRouting": {
+    "enabled": true,
+    "takeoverPolicy": "on_call",
+    "autoBindAgy": true,
+    "downlinkSourceMode": "direct_virtual",
+    "silentSinkId": "",
+    "aiMicRenderId": "",
+    "aiMicCaptureId": "",
+    "phoneMicRenderId": "",
+    "phoneMicCaptureId": "",
+    "monitorRenderId": "",
+    "simCaptureId": "",
+    "monitorEnabled": false,
+    "monitorVolume": 0.8,
+    "monitorIncludeCaller": true,
+    "monitorIncludeAi": true
+  },
   "phoneLinkEnabled": true,
   "autoAnswerDelaySeconds": 2,
   "smtp": {

@@ -20,6 +20,7 @@
           <span id="warmPoolBadge" class="sub-status">预热池：空闲</span>
           <span id="powerGuardBadge" class="sub-status">防休眠：未启用</span>
           <span id="phoneLinkBadge" class="sub-status">Phone Link：检测中...</span>
+          <span id="audioEngineBadge" class="sub-status">内置音频引擎：检测中...</span>
           <span id="wsConnBadge" class="sub-status">控制台连接：⏳ 连接中...</span>
         </div>
       </div>
@@ -50,8 +51,20 @@
             <span id="liveVoiceState" class="voice-state-pill">🎵 正在播放预录开场白</span>
           </div>
           <div class="call-actions">
+            <button id="liveMonitorBtn" class="btn btn-outline">🔊 旁听：关</button>
             <button id="muteCallBtn" class="btn btn-outline">🔇 切换静音</button>
             <button id="hangupCallBtn" class="btn btn-danger">⏹️ 挂断并归档</button>
+          </div>
+        </div>
+
+        <div class="vu-meter-row">
+          <div class="vu-item">
+            <span class="vu-label">📥 下行（对方→AI）</span>
+            <div class="vu-track"><div id="vuDownlinkBar" class="vu-fill vu-down"></div></div>
+          </div>
+          <div class="vu-item">
+            <span class="vu-label">📤 上行（AI+开场白→对方）</span>
+            <div class="vu-track"><div id="vuUplinkBar" class="vu-fill vu-up"></div></div>
           </div>
         </div>
 
@@ -315,8 +328,41 @@
     <!-- 第 3 区：硬件通道与 SMTP 单向邮件通知 -->
     <div class="grid-two">
       <section class="card">
-        <h2>🔊 3. 通话时长、Phone Link 与声卡路由</h2>
-        <p class="muted section-desc">本机测试时保持默认扬声器即可；连手机 Phone Link 实战时开启自动接听并指定虚拟声卡通道。</p>
+        <h2>🔊 3. 内置 WASAPI 音频引擎与 Phone Link 托管</h2>
+        <p class="muted section-desc">全部混音、开场白直发、旁听与声卡切换已内建于本软件，无需打开 VoiceMeeter 界面或手工改 <code>mmsys.cpl</code> / 音量合成器。</p>
+
+        <div id="audioEngineSummaryBox" class="audio-status-box">
+          正在检测本机 WASAPI 音频端点与 BTAGService 状态...
+        </div>
+
+        <div class="checkbox-row">
+          <input id="audioEngineEnabledInput" type="checkbox" checked />
+          <label for="audioEngineEnabledInput">启用内置常驻 WASAPI 音频路由引擎（推荐）</label>
+        </div>
+
+        <div class="checkbox-row">
+          <input id="autoBindAgyInput" type="checkbox" checked />
+          <label for="autoBindAgyInput">自动按进程绑定 <code>agy.exe</code> 声卡（免手动配置 Win11 音量合成器）</label>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="takeoverPolicySelect">系统默认声卡自动接管策略</label>
+            <select id="takeoverPolicySelect">
+              <option value="on_call">仅来电通话期接管（推荐 · 平时不影响看视频/打游戏）</option>
+              <option value="when_armed">ARMED 待命期间持续接管（关闭即还原）</option>
+              <option value="manual">不自动切换系统默认声卡（手动模式）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="downlinkSourceSelect">电话下行采集方式（防串音）</label>
+            <select id="downlinkSourceSelect">
+              <option value="direct_virtual">直连 AI 虚拟麦通道（推荐 · 免受 BTAGService 权限拦截，零卡顿）</option>
+              <option value="process_loopback">BTAGService 进程回环（仅管理员权限适用）</option>
+              <option value="endpoint_loopback">Silent Sink 端点回环（备用）</option>
+            </select>
+          </div>
+        </div>
 
         <div class="checkbox-row">
           <input id="phoneLinkEnabledInput" type="checkbox" checked />
@@ -334,19 +380,77 @@
           </div>
         </div>
 
-        <div class="form-group">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
-            <label for="outputDeviceSelect" style="margin-bottom:0;">开场白 WAV 播放目标声卡</label>
-            <button id="refreshDevicesBtn" type="button" class="btn-chip">🔄 刷新声卡列表</button>
+        <div class="monitor-box">
+          <div class="monitor-head">
+            <label class="checkbox-inline" style="padding:0;">
+              <input id="monitorEnabledInput" type="checkbox" />
+              <span>🔊 通话时在物理音箱实时旁听（零回声）</span>
+            </label>
+            <div class="monitor-vol">
+              <span class="muted" style="margin:0;">音量 <strong id="monitorVolLabel">80%</strong></span>
+              <input id="monitorVolumeInput" type="range" min="0" max="1.5" step="0.05" value="0.8" />
+            </div>
           </div>
-          <select id="outputDeviceSelect">
-            <option value="">跟随系统默认扬声器（本机直接试听测试）</option>
-          </select>
-          <span class="field-hint">Phone Link 实战时选 <code>Voicemeeter AUX Input</code>（通道 B 送给对方）。</span>
+          <div class="monitor-sources">
+            <label class="checkbox-inline" style="padding:0;font-size:12.5px;">
+              <input id="monitorIncludeCallerInput" type="checkbox" checked />
+              <span>旁听对方声音</span>
+            </label>
+            <label class="checkbox-inline" style="padding:0;font-size:12.5px;">
+              <input id="monitorIncludeAiInput" type="checkbox" checked />
+              <span>旁听 AI 与开场白</span>
+            </label>
+          </div>
         </div>
 
-        <div class="card-actions">
-          <button id="saveAudioBtn" class="btn btn-primary">💾 保存 Phone Link 与声卡设置</button>
+        <details class="preview-details" style="margin-top:10px;">
+          <summary>⚙️ 高级：精确 WASAPI 端点映射（默认全自动识别，无需手动指定）</summary>
+          <div class="endpoint-grid">
+            <div class="form-group">
+              <label for="silentSinkSelect">静音接收端 (Silent Sink · Render)</label>
+              <select id="silentSinkSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="monitorRenderSelect">物理旁听 / 模拟播放音箱 (Render)</label>
+              <select id="monitorRenderSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="aiMicRenderSelect">AI 虚拟麦写入端 (AI Mic · Render)</label>
+              <select id="aiMicRenderSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="aiMicCaptureSelect">AI 虚拟麦采集端 (AI Mic · Capture)</label>
+              <select id="aiMicCaptureSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="phoneMicRenderSelect">电话虚拟麦写入端 (Phone Mic · Render)</label>
+              <select id="phoneMicRenderSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="phoneMicCaptureSelect">电话虚拟麦采集端 (Phone Mic · Capture)</label>
+              <select id="phoneMicCaptureSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="simCaptureSelect">本机模拟来电物理麦 (Sim Mic · Capture)</label>
+              <select id="simCaptureSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="outputDeviceSelect">兼容旧模式：开场白独立播放设备</label>
+              <select id="outputDeviceSelect">
+                <option value="">跟随系统默认扬声器</option>
+              </select>
+            </div>
+          </div>
+        </details>
+
+        <div id="audioSelfTestResult" class="audio-selftest-box hidden"></div>
+
+        <div class="card-actions" style="flex-wrap:wrap;">
+          <button id="saveAudioBtn" class="btn btn-primary">💾 保存音频引擎与 Phone Link 设置</button>
+          <button id="refreshDevicesBtn" type="button" class="btn btn-outline btn-sm">🔄 刷新声卡</button>
+          <button id="selfTestUplinkBtn" type="button" class="btn btn-outline btn-sm">🧪 环路自检 (上行)</button>
+          <button id="selfTestDownlinkBtn" type="button" class="btn btn-outline btn-sm">🧪 环路自检 (下行)</button>
+          <button id="restoreDefaultsBtn" type="button" class="btn btn-outline btn-sm">↺ 恢复默认声卡</button>
         </div>
       </section>
 

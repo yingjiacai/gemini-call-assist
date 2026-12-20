@@ -107,36 +107,32 @@ if ($phoneProc) {
   Write-Check 'WARN' 'Phone Link 进程' '当前未运行（Phase 3 联调前请先打开「手机连接」应用并完成蓝牙配对）'
 }
 
-# 3. Dual Virtual Audio Channels (VoiceMeeter / VB-Cable)
-Write-Section "3. 双虚拟声卡通道检查 (Phase 3 零回声闭环)"
+# 3. Built-in WASAPI AudioEngine & Virtual Audio Endpoints
+Write-Section "3. 内置 WASAPI 音频引擎与虚拟声卡端点检查"
 if (Test-Path $audioBridgeExe) {
   $playbackOut = (& $audioBridgeExe list-devices 2>$null)
   $captureOut = (& $audioBridgeExe list-capture-devices 2>$null)
 
-  $hasVmVaioIn = ($playbackOut | Select-String -Pattern 'Voicemeeter Input|CABLE Input' -Quiet)
-  $hasVmAuxIn = ($playbackOut | Select-String -Pattern 'Voicemeeter AUX Input|Hi-Fi Cable' -Quiet)
-  $hasVmCapture = ($captureOut | Select-String -Pattern 'Voicemeeter Out|CABLE Output' -Quiet)
+  $hasCallAssist = ($playbackOut | Select-String -Pattern 'CallAssist' -Quiet) -and ($captureOut | Select-String -Pattern 'CallAssist' -Quiet)
+  $hasVmVaioIn = ($playbackOut | Select-String -Pattern 'Voicemeeter Input|CABLE.*Input|Virtual' -Quiet)
+  $hasVmAuxIn = ($playbackOut | Select-String -Pattern 'Voicemeeter AUX Input|Hi-Fi Cable|CABLE-B' -Quiet)
+  $hasVmCapture = ($captureOut | Select-String -Pattern 'Voicemeeter Out|CABLE.*Output|Virtual' -Quiet)
 
-  if ($hasVmVaioIn -and $hasVmAuxIn -and $hasVmCapture) {
-    Write-Check 'OK' '双虚拟声卡驱动' '已检测到 VoiceMeeter / VB-Cable 双通道输入与输出设备'
+  if ($hasCallAssist) {
+    Write-Check 'OK' '虚拟声卡驱动' '已检测到自研 CallAssist 极简无头驱动（零第三方软件）'
+  } elseif ($hasVmVaioIn -and $hasVmAuxIn -and $hasVmCapture) {
+    Write-Check 'OK' '虚拟声卡驱动' '已检测到双通道虚拟端点（内置 WASAPI AudioEngine 自动托管，无需手工配 VoiceMeeter 界面）'
   } elseif ($hasVmVaioIn -or $hasVmCapture) {
-    Write-Check 'WARN' '双虚拟声卡驱动' '仅检测到部分虚拟声卡通道，请确认具备两套独立通道（A + B）'
+    Write-Check 'WARN' '虚拟声卡驱动' '仅检测到部分虚拟声卡通道，请确认具备两套独立通道（或安装第二层 CallAssist 驱动）'
   } else {
-    Write-Check 'FAIL' '双虚拟声卡驱动' '未检测到 VoiceMeeter 或 VB-Cable，请先安装并重启'
+    Write-Check 'WARN' '虚拟声卡驱动' '未检测到双通道虚拟端点（本机模拟来电仍可用，真机电话需虚拟端点）'
   }
 
-  $vmProc = Get-Process -Name 'voicemeeter*' -ErrorAction SilentlyContinue
-  if ($vmProc) {
-    Write-Check 'OK' 'VoiceMeeter 控制台进程' "运行中 ($($vmProc[0].ProcessName))"
-  } else {
-    Write-Check 'WARN' 'VoiceMeeter 控制台进程' '未在运行（若使用 VoiceMeeter 路由，请在通话前启动并开启随开机自启）'
-  }
-
-  Write-Host "  播放设备 (输出):" -ForegroundColor DarkGray
+  Write-Host "  播放设备 (WASAPI 完整名):" -ForegroundColor DarkGray
   foreach ($line in $playbackOut) {
     if ($line -match '^\s*\[\d+\]') { Write-Host "    $($line.Trim())" -ForegroundColor Gray }
   }
-  Write-Host "  录制设备 (输入):" -ForegroundColor DarkGray
+  Write-Host "  录制设备 (WASAPI 完整名):" -ForegroundColor DarkGray
   foreach ($line in $captureOut) {
     if ($line -match '^\s*\[\d+\]') { Write-Host "    $($line.Trim())" -ForegroundColor Gray }
   }

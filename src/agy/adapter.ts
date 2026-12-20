@@ -6,12 +6,25 @@ import {
   stripAnsi,
   parseLiveTelemetry,
   compactAsrPartials,
+  TerminalScreen,
   type LiveVoiceState,
 } from './ansiParser.ts';
-import { extractConversationIdFromLog } from './contextInspector.ts';
+import {
+  detectExecutorErrorInLog,
+  extractConversationIdFromLog,
+  getLatestPlannerResponse,
+  readVoiceChatSessions,
+  type VoiceChatSession,
+} from './contextInspector.ts';
 import { ensureAudioBridgeExe, resolveAgyBinary } from './greetingBaker.ts';
 import { renderPromptTemplate, type AppConfig } from '../config/schema.ts';
-import type { CallRecord, TranscriptTurn, UrgencyLevel } from '../db/store.ts';
+import type {
+  CallRecord,
+  EmailDeliveryStatus,
+  TranscriptTurn,
+  UrgencyLevel,
+} from '../db/store.ts';
+import type { AudioEngineController } from '../audio/audioEngineController.ts';
 
 export type WarmStatus = 'idle' | 'warming' | 'ready' | 'error';
 
@@ -47,10 +60,163 @@ export function detectVoiceSessionEndReason(logContent: string): string | null {
   return match ? match[1] : null;
 }
 
+function safeReadUtf8(filePath: string): string {
+  try {
+    return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+  } catch {
+    return '';
+  }
+}
+
+export function extractTranscriptFromVoiceChat(
+  voiceChats: VoiceChatSession[],
+  greetingText: string
+): {
+  transcript: TranscriptTurn[];
+  callerUtterances: string[];
+  voiceSummary: string;
+} {
+  const transcript: TranscriptTurn[] = [
+    { speaker: 'assistant', text: `（预播开场白）${greetingText}` },
+  ];
+  const callerUtterances: string[] = [];
+
+  for (const chat of voiceChats) {
+    for (const line of chat.lines) {
+      const text = typeof line.text === 'string' ? line.text.trim() : '';
+      if (!text) continue;
+      if (line.role === 'ROLE_USER') {
+        transcript.push({ speaker: 'caller', text });
+        callerUtterances.push(text);
+      } else if (line.role === 'ROLE_VOICE') {
+        transcript.push({ speaker: 'assistant', text });
+      }
+    }
+  }
+
+  const voiceSummary =
+    [...voiceChats]
+      .reverse()
+      .find((c) => typeof c.summary === 'string' && c.summary.trim().length > 0)
+      ?.summary?.trim() ?? '';
+
+  return { transcript, callerUtterances, voiceSummary };
+}
+
+export function formatVoiceChatForArchiveFallback(
+  voiceChats: VoiceChatSession[],
+  rawAsrSnippets: string[]
+): string {
+  const voiceLines: string[] = [];
+  for (const chat of voiceChats) {
+    for (const line of chat.lines) {
+      const text = typeof line.text === 'string' ? line.text.trim() : '';
+      if (!text) continue;
+      if (line.role === 'ROLE_USER') {
+        voiceLines.push(`来电方：${text}`);
+      } else if (line.role === 'ROLE_VOICE') {
+        voiceLines.push(`助手：${text}`);
+      }
+    }
+  }
+  if (voiceLines.length > 0) {
+    return JSON.stringify(voiceLines.slice(-24));
+  }
+  const compactedAsr = compactAsrPartials(rawAsrSnippets);
+  return compactedAsr.length > 0 ? JSON.stringify(compactedAsr.slice(-8)) : '[]';
+}
+
+export function buildFallbackCallRecord(params: {
+  callId: string;
+  createdAt: string;
+  durationSec: number;
+  callerDisplay: string;
+  greetingText: string;
+  rawAsrSnippets: string[];
+  voiceChats: VoiceChatSession[];
+  failureReason?: string;
+  emailStatus: EmailDeliveryStatus;
+}): CallRecord {
+  const { transcript: voiceTranscript, callerUtterances, voiceSummary } =
+    extractTranscriptFromVoiceChat(params.voiceChats, params.greetingText);
+  const compactedAsr = compactAsrPartials(params.rawAsrSnippets);
+  const hasVoiceDialogue = voiceTranscript.length > 1;
+  const reasonPrefix = params.failureReason
+    ? `AI 结构化归档失败（${params.failureReason}）`
+    : 'AI 结构化归档超时';
+
+  let transcript: TranscriptTurn[];
+  let finalAsr: string[];
+  let summaryCore: string;
+  let details: string;
+
+  if (hasVoiceDialogue) {
+    transcript = voiceTranscript;
+    finalAsr = callerUtterances.length > 0 ? callerUtterances : compactedAsr;
+    summaryCore =
+      callerUtterances.length > 0
+        ? callerUtterances.join('；')
+        : voiceSummary || '语音通话已记录';
+    const detailLines: string[] = [
+      `${reasonPrefix}，已从 agy 原始语音记录自动还原完整对话（共 ${voiceTranscript.length - 1} 条）。`,
+    ];
+    if (voiceSummary) {
+      detailLines.push(`语音会话摘要：${voiceSummary}`);
+    }
+    if (callerUtterances.length > 0) {
+      detailLines.push(
+        `来电方主要内容：\n${callerUtterances.map((t, idx) => `${idx + 1}. ${t}`).join('\n')}`
+      );
+    }
+    details = detailLines.join('\n');
+  } else {
+    transcript = [
+      { speaker: 'assistant', text: `（预播开场白）${params.greetingText}` },
+      ...compactedAsr.map((text) => ({ speaker: 'caller' as const, text })),
+    ];
+    finalAsr = compactedAsr;
+    summaryCore =
+      compactedAsr.length > 0
+        ? compactedAsr.join('；')
+        : voiceSummary || '对方未发言或通话极短即挂断';
+    if (compactedAsr.length > 0) {
+      details = `${reasonPrefix}，已自动保存合并后的语音识别记录：\n${compactedAsr.join('\n')}`;
+    } else if (voiceSummary) {
+      details = `${reasonPrefix}，语音会话摘要：${voiceSummary}`;
+    } else {
+      details = '电话接通后未捕获到有效语音即挂断。';
+    }
+  }
+
+  const wechatGuided =
+    /(微信|wechat)/i.test(params.greetingText) ||
+    transcript.some((t) => t.speaker === 'assistant' && /(微信|wechat)/i.test(t.text));
+
+  return {
+    id: params.callId,
+    createdAt: params.createdAt,
+    durationSec: params.durationSec,
+    callerDisplay: params.callerDisplay,
+    callerName: '未知',
+    identity: '未知',
+    urgency: 'low',
+    summary: `（兜底归档）${summaryCore.slice(0, 60)}`,
+    details,
+    callerContact: '',
+    wechatGuided,
+    greetingText: params.greetingText,
+    transcript,
+    rawAsrSnippets: finalAsr,
+    emailStatus: params.emailStatus,
+    emailError: '',
+  };
+}
+
 export interface ManagedAgyInstance {
   term: pty.IPty;
   logPath: string;
   cleanBuffer: string;
+  screen: TerminalScreen;
   exited: boolean;
   timeline: ContextTimelineEntry[];
   nextSeq: number;
@@ -133,18 +299,21 @@ export class AgyWarmPool {
   private warmError = '';
   private desiredArmed = false;
   private currentConfig: AppConfig;
+  private readonly audioEngine?: AudioEngineController;
   private readonly onUpdate?: () => void;
 
   constructor(
     repoRoot: string,
     workspaceDir: string,
     initialConfig: AppConfig,
-    onUpdate?: () => void
+    onUpdate?: () => void,
+    audioEngine?: AudioEngineController
   ) {
     this.repoRoot = repoRoot;
     this.workspaceDir = workspaceDir;
     this.currentConfig = initialConfig;
     this.onUpdate = onUpdate;
+    this.audioEngine = audioEngine;
   }
 
   public getStatus(): {
@@ -203,7 +372,9 @@ export class AgyWarmPool {
     }
     this.invalidateWarm();
     this.setStatus('idle');
-    return await this.spawnAndBriefInstance(callerDisplay);
+    return await this.spawnAndBriefInstance(callerDisplay, undefined, undefined, {
+      failOnBriefError: false,
+    });
   }
 
   public triggerReplenishIfArmed(): void {
@@ -272,7 +443,8 @@ export class AgyWarmPool {
             }
           }
         },
-        () => gen !== this.warmGeneration || !this.desiredArmed
+        () => gen !== this.warmGeneration || !this.desiredArmed,
+        { failOnBriefError: true }
       );
 
       if (this.pendingWarmTerm === inst.term) {
@@ -295,6 +467,15 @@ export class AgyWarmPool {
       this.warmInstance = inst;
       this.setStatus('ready');
     } catch (err) {
+      if (this.pendingWarmTerm) {
+        const pending = this.pendingWarmTerm;
+        this.pendingWarmTerm = null;
+        try {
+          pending.kill();
+        } catch {
+          // ignore
+        }
+      }
       if (gen !== this.warmGeneration || !this.desiredArmed) {
         return;
       }
@@ -306,7 +487,8 @@ export class AgyWarmPool {
   private async spawnAndBriefInstance(
     callerLabel: string,
     onTermSpawned?: (term: pty.IPty) => void,
-    shouldAbort?: () => boolean
+    shouldAbort?: () => boolean,
+    options?: { failOnBriefError?: boolean }
   ): Promise<ManagedAgyInstance> {
     const cfg = this.currentConfig;
     const agyPath = resolveAgyBinary();
@@ -351,10 +533,15 @@ export class AgyWarmPool {
     );
     onTermSpawned?.(term);
 
+    if (this.audioEngine && cfg.audioRouting.enabled && cfg.audioRouting.autoBindAgy) {
+      void this.audioEngine.bindAgyProcess(term.pid, { retries: 1 }).catch(() => {});
+    }
+
     const inst: ManagedAgyInstance = {
       term,
       logPath,
       cleanBuffer: '',
+      screen: new TerminalScreen(140, 36),
       exited: false,
       timeline: [],
       nextSeq: 1,
@@ -382,11 +569,11 @@ export class AgyWarmPool {
     );
 
     term.onData((chunk: string) => {
+      inst.screen.write(chunk);
       const cleaned = stripAnsi(chunk);
-      if (cleaned.trim().length === 0) {
-        return;
+      if (cleaned.trim().length > 0) {
+        inst.cleanBuffer += cleaned;
       }
-      inst.cleanBuffer += cleaned;
       for (const fn of inst.onDataListeners) {
         fn(cleaned);
       }
@@ -409,6 +596,17 @@ export class AgyWarmPool {
       }
     });
 
+    const killAndThrow = (message: string): never => {
+      if (!inst.exited) {
+        try {
+          term.kill();
+        } catch {
+          // ignore
+        }
+      }
+      throw new Error(message);
+    };
+
     const tStart = Date.now();
     while (
       !/auto\s*·\s*(Gemini|Claude|Orchestrator)/i.test(inst.cleanBuffer) &&
@@ -416,7 +614,7 @@ export class AgyWarmPool {
       Date.now() - tStart < 20000
     ) {
       if (shouldAbort?.()) {
-        throw new Error('预热已取消');
+        killAndThrow('预热已取消');
       }
       if (inst.exited) {
         throw new Error('agy.exe 在启动阶段意外退出');
@@ -425,7 +623,7 @@ export class AgyWarmPool {
     }
     await sleep(600);
     if (shouldAbort?.()) {
-      throw new Error('预热已取消');
+      killAndThrow('预热已取消');
     }
 
     // Send User-authored Turn-1 Pre-Call Briefing Prompt!
@@ -441,31 +639,76 @@ export class AgyWarmPool {
       renderedPreCallPrompt
     );
 
-    const checkpoint = inst.cleanBuffer.length;
+    const logOffsetBeforeBrief = safeReadUtf8(logPath).length;
     await sendLine(term, renderedPreCallPrompt);
 
     const ackKeyword = cfg.ackKeyword.trim() || '我知道了';
     const tSeed = Date.now();
     let matchedAck = false;
-    while (Date.now() - tSeed < 18000) {
+    let actualAckReply = '';
+    let briefError = '';
+
+    while (Date.now() - tSeed < 20000) {
       if (shouldAbort?.()) {
-        throw new Error('预热已取消');
+        killAndThrow('预热已取消');
       }
       if (inst.exited) {
         throw new Error('agy.exe 在等待第 1 轮确认回复时退出');
       }
-      const delta = inst.cleanBuffer.slice(checkpoint);
-      // Avoid matching our own echoed prompt line by checking after the prompt or second occurrence
-      const occurrences = delta.split(ackKeyword).length - 1;
-      if (occurrences >= 2 || (!renderedPreCallPrompt.includes(ackKeyword) && occurrences >= 1)) {
-        matchedAck = true;
+
+      const logContent = safeReadUtf8(logPath);
+      const convId = extractConversationIdFromLog(logPath);
+      if (convId) {
+        const plannerResp = getLatestPlannerResponse(convId, 1);
+        if (plannerResp) {
+          matchedAck = true;
+          actualAckReply = plannerResp.content?.trim() || ackKeyword;
+          break;
+        }
+      }
+
+      const execErr = detectExecutorErrorInLog(logContent, logOffsetBeforeBrief);
+      if (execErr) {
+        briefError = execErr;
         break;
       }
+
+      // Only fall back to rendered screen inspection if conversationId never appeared after 4s
+      if (!convId && Date.now() - tSeed >= 4000) {
+        const replyLine = inst.screen
+          .getLines()
+          .find(
+            (line) =>
+              line.includes(ackKeyword) &&
+              !line.includes('只回答') &&
+              !line.includes('预播开场白') &&
+              line.trim().length <= ackKeyword.length + 24
+          );
+        if (replyLine) {
+          matchedAck = true;
+          actualAckReply = replyLine.trim();
+          break;
+        }
+      }
+
       await sleep(120);
     }
-    await sleep(250);
+    await sleep(200);
 
-    inst.ackReply = matchedAck ? ackKeyword : '（已完成第 1 轮响应）';
+    if (briefError) {
+      if (options?.failOnBriefError) {
+        killAndThrow(`预热第 1 轮交底失败：${briefError}`);
+      }
+      inst.ackReply = `（第 1 轮交底失败：${briefError}，直接进入语音模式）`;
+    } else if (matchedAck) {
+      inst.ackReply = actualAckReply || ackKeyword;
+    } else {
+      if (options?.failOnBriefError) {
+        killAndThrow('预热第 1 轮等待确认回复超时（未检测到模型完成响应）');
+      }
+      inst.ackReply = '（第 1 轮确认超时，直接进入语音模式）';
+    }
+
     appendTimeline(
       inst,
       'assistant_reply',
@@ -499,10 +742,13 @@ export class ActiveCallSession {
 
   private readonly inst: ManagedAgyInstance;
   private readonly cfg: AppConfig;
+  private readonly callMode: 'phone' | 'simulation';
+  private readonly audioEngine?: AudioEngineController;
   private readonly workspaceDir: string;
   private readonly greetingWavPath: string;
   private readonly audioBridgeExe: string;
   private wavPlayer: ChildProcess | null = null;
+  private usingManagedEngine = false;
   private wavFinished = false;
   private tempMutedForSpeaker = false;
   private muted = false;
@@ -517,6 +763,8 @@ export class ActiveCallSession {
     callerDisplay: string;
     inst: ManagedAgyInstance;
     cfg: AppConfig;
+    callMode?: 'phone' | 'simulation';
+    audioEngine?: AudioEngineController;
     repoRoot: string;
     workspaceDir: string;
     greetingWavPath: string;
@@ -526,6 +774,8 @@ export class ActiveCallSession {
     this.startedAtMs = Date.now();
     this.inst = params.inst;
     this.cfg = params.cfg;
+    this.callMode = params.callMode ?? 'simulation';
+    this.audioEngine = params.audioEngine;
     this.workspaceDir = params.workspaceDir;
     this.greetingWavPath = params.greetingWavPath;
     this.audioBridgeExe = ensureAudioBridgeExe(params.repoRoot);
@@ -542,6 +792,11 @@ export class ActiveCallSession {
   public forceKill(): void {
     this.stopVoiceEndMonitor();
     this.stopWavPlayback();
+    if (this.usingManagedEngine && this.audioEngine) {
+      this.audioEngine.setActiveGreetingListeners(null);
+      void this.audioEngine.stopCallRoute().catch(() => {});
+      this.usingManagedEngine = false;
+    }
     this.inst.onDataListeners.length = 0;
     this.inst.onExitListeners.length = 0;
     if (!this.inst.exited) {
@@ -601,8 +856,22 @@ export class ActiveCallSession {
       events.onSessionExited?.(exitCode);
     });
 
+    const useManagedEngine = Boolean(
+      this.audioEngine && this.cfg.audioRouting.enabled && process.platform === 'win32'
+    );
+    const speakerEchoGuard = this.callMode === 'simulation' && !this.cfg.fullDuplex;
+
     this.inst.onDataListeners.push((cleaned) => {
-      const tel = parseLiveTelemetry(cleaned);
+      const screenTel = parseLiveTelemetry(this.inst.screen.getText());
+      const chunkTel =
+        screenTel.voiceState && screenTel.callerAsr
+          ? screenTel
+          : parseLiveTelemetry(cleaned);
+      const tel = {
+        voiceState: screenTel.voiceState ?? chunkTel.voiceState,
+        callerAsr: screenTel.callerAsr ?? chunkTel.callerAsr,
+      };
+
       if (tel.voiceState && tel.voiceState !== this.lastVoiceState) {
         this.lastVoiceState = tel.voiceState;
         this.muted = tel.voiceState === 'muted';
@@ -610,54 +879,105 @@ export class ActiveCallSession {
       }
       if (tel.callerAsr && tel.callerAsr !== this.lastAsr) {
         this.lastAsr = tel.callerAsr;
-        // When testing on speakers (no virtual cable), ignore acoustic echo while greeting.wav is still playing
-        if (!this.cfg.virtualOutputDevice && !this.wavFinished) {
+        // When testing on speakers with echo guard, ignore acoustic echo while greeting.wav is still playing
+        const ignoreEchoDuringGreeting = useManagedEngine
+          ? speakerEchoGuard && !this.wavFinished
+          : !this.cfg.virtualOutputDevice && !this.wavFinished;
+        if (ignoreEchoDuringGreeting) {
           return;
         }
         this.rawAsrSnippets.push(tel.callerAsr);
         events.onCallerAsr?.(tel.callerAsr);
 
-        if (this.cfg.virtualOutputDevice && !this.wavFinished && this.wavPlayer) {
-          this.stopWavPlayback();
+        const allowBargeInStop = useManagedEngine
+          ? (this.callMode === 'phone' || !speakerEchoGuard) && !this.wavFinished
+          : Boolean(this.cfg.virtualOutputDevice) && !this.wavFinished && Boolean(this.wavPlayer);
+        if (allowBargeInStop) {
+          this.stopWavPlayback(false);
         }
       }
     });
 
-    // 1. Immediately play baked greeting.wav
-    if (fs.existsSync(this.greetingWavPath)) {
-      const playArgs = ['play', '--in', this.greetingWavPath];
-      if (this.cfg.virtualOutputDevice) {
-        playArgs.push('--device', this.cfg.virtualOutputDevice);
-      }
-      this.wavPlayer = spawn(this.audioBridgeExe, playArgs, {
-        stdio: ['ignore', 'pipe', 'ignore'],
-        windowsHide: true,
-      });
+    // 1. Start built-in resident WASAPI AudioEngine route & trigger 0ms RAM greeting playback
+    if (useManagedEngine && this.audioEngine) {
+      try {
+        this.usingManagedEngine = true;
+        this.audioEngine.setActiveGreetingListeners({
+          onStarted: (latency) => {
+            appendTimeline(
+              this.inst,
+              'voice_event',
+              `来电接通并发动作 #1：内置 WASAPI 内存直发开场白 (${latency}ms 响起)`,
+              `正在通过内置 AudioEngine (${this.callMode === 'phone' ? '真机双工模式' : '本机模拟模式'}) 播放 greeting.wav：「${this.cfg.greetingText}」`
+            );
+            events.onGreetingPlaybackStarted?.(latency);
+          },
+          onFinished: () => {
+            this.onWavEnded(t0, events);
+          },
+        });
 
-      this.wavPlayer.stdout?.on('data', (d: Buffer) => {
-        const txt = d.toString('utf8');
-        if (txt.includes('PLAYBACK_STARTED')) {
-          const latency = Date.now() - t0;
-          appendTimeline(
-            this.inst,
-            'voice_event',
-            `来电接通并发动作 #1：播放预录开场白 (${latency}ms 响起)`,
-            `正在向对方播放 greeting.wav（语音模板：${this.cfg.voicePersona}）：「${this.cfg.greetingText}」`
-          );
-          events.onGreetingPlaybackStarted?.(latency);
+        await this.audioEngine.startCallRoute({
+          mode: this.callMode,
+          agyPid: this.inst.term.pid,
+          speakerEchoGuard,
+        });
+
+        if (fs.existsSync(this.greetingWavPath)) {
+          const playRes = await this.audioEngine.playGreeting(this.greetingWavPath);
+          if (!playRes.playing) {
+            this.wavFinished = true;
+          }
+        } else {
+          this.wavFinished = true;
         }
-        if (txt.includes('PLAYBACK_FINISHED')) {
+      } catch (err) {
+        console.warn(
+          '⚠️ [ActiveCallSession] 内置 WASAPI AudioEngine 启动失败，降级到独立播放:',
+          err instanceof Error ? err.message : String(err)
+        );
+        this.usingManagedEngine = false;
+        this.audioEngine.setActiveGreetingListeners(null);
+      }
+    }
+
+    // Legacy fallback: spawn standalone AudioBridge.exe play if managed engine disabled or failed
+    if (!this.usingManagedEngine) {
+      if (fs.existsSync(this.greetingWavPath)) {
+        const playArgs = ['play', '--in', this.greetingWavPath];
+        if (this.cfg.virtualOutputDevice) {
+          playArgs.push('--device', this.cfg.virtualOutputDevice);
+        }
+        this.wavPlayer = spawn(this.audioBridgeExe, playArgs, {
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
+        });
+
+        this.wavPlayer.stdout?.on('data', (d: Buffer) => {
+          const txt = d.toString('utf8');
+          if (txt.includes('PLAYBACK_STARTED')) {
+            const latency = Date.now() - t0;
+            appendTimeline(
+              this.inst,
+              'voice_event',
+              `来电接通并发动作 #1：播放预录开场白 (${latency}ms 响起)`,
+              `正在向对方播放 greeting.wav（语音模板：${this.cfg.voicePersona}）：「${this.cfg.greetingText}」`
+            );
+            events.onGreetingPlaybackStarted?.(latency);
+          }
+          if (txt.includes('PLAYBACK_FINISHED')) {
+            this.onWavEnded(t0, events);
+          }
+        });
+        this.wavPlayer.on('error', () => {
           this.onWavEnded(t0, events);
-        }
-      });
-      this.wavPlayer.on('error', () => {
-        this.onWavEnded(t0, events);
-      });
-      this.wavPlayer.on('close', () => {
-        this.onWavEnded(t0, events);
-      });
-    } else {
-      this.wavFinished = true;
+        });
+        this.wavPlayer.on('close', () => {
+          this.onWavEnded(t0, events);
+        });
+      } else {
+        this.wavFinished = true;
+      }
     }
 
     // 2. Simultaneously enter /voice live on the pre-briefed agy session!
@@ -677,14 +997,34 @@ export class ActiveCallSession {
         break;
       }
       const delta = this.inst.cleanBuffer.slice(beforeVoice);
-      if (/(?:Live\s+\d{2}:\d{2}\s*·\s*|\b)listening(?=\s*·|\s+f6\b)/i.test(delta)) {
+      const screenText = this.inst.screen.getText();
+      if (
+        /(?:Live\s+\d{2}:\d{2}\s*·\s*|\b)listening(?=\s*·|\s+f6\b)/i.test(delta) ||
+        /(?:Live\s+\d{2}:\d{2}\s*·\s*|\b)listening(?=\s*·|\s+f6\b)/i.test(screenText)
+      ) {
         break;
       }
       await sleep(100);
     }
 
+    // Ensure agy.exe is programmatically bound to isolated virtual endpoints via IAudioPolicyConfigFactory
+    // once its WASAPI audio session has been initialized by /voice live.
+    if (
+      this.usingManagedEngine &&
+      this.audioEngine &&
+      this.cfg.audioRouting.autoBindAgy &&
+      !this.inst.exited
+    ) {
+      void this.audioEngine
+        .bindAgyProcess(this.inst.term.pid, { retries: 12, retryDelayMs: 350 })
+        .catch(() => {});
+    }
+
     // Set speaker-echo mute guard BEFORE awaiting sendLine to avoid race if WAV finishes mid-write
-    if (!this.cfg.virtualOutputDevice && !this.wavFinished && !this.inst.exited) {
+    const needTuiMuteGuard = this.usingManagedEngine
+      ? speakerEchoGuard && !this.audioEngine?.getStatus().recommended.readyForPhoneRoute
+      : !this.cfg.virtualOutputDevice;
+    if (needTuiMuteGuard && !this.wavFinished && !this.inst.exited) {
       this.tempMutedForSpeaker = true;
       this.muted = true;
       await sendLine(this.inst.term, '/voice mute');
@@ -728,7 +1068,10 @@ export class ActiveCallSession {
     events.onGreetingPlaybackFinished?.(elapsed);
   }
 
-  public stopWavPlayback(): void {
+  public stopWavPlayback(immediate = true): void {
+    if (this.usingManagedEngine && this.audioEngine) {
+      void this.audioEngine.stopGreeting(immediate).catch(() => {});
+    }
     if (this.wavPlayer && !this.wavPlayer.killed) {
       try {
         this.wavPlayer.kill();
@@ -763,7 +1106,12 @@ export class ActiveCallSession {
 
   public async hangupAndSummarize(): Promise<CallRecord> {
     this.stopVoiceEndMonitor();
-    this.stopWavPlayback();
+    this.stopWavPlayback(true);
+    if (this.usingManagedEngine && this.audioEngine) {
+      this.audioEngine.setActiveGreetingListeners(null);
+      await this.audioEngine.stopCallRoute().catch(() => {});
+      this.usingManagedEngine = false;
+    }
     const durationSec = Math.max(1, Math.round((Date.now() - this.startedAtMs) / 1000));
     const createdAt = new Date(this.startedAtMs).toISOString();
     const jsonRelPath = `call_logs/${this.callId}.json`;
@@ -772,6 +1120,9 @@ export class ActiveCallSession {
     this.inst.onDataListeners.length = 0;
     this.inst.onExitListeners.length = 0;
 
+    let archiveFailureReason = '';
+    const emailStatus: EmailDeliveryStatus = this.cfg.smtp.enabled ? 'pending' : 'skipped';
+
     try {
       if (!this.inst.exited) {
         this.inst.term.write('\x15');
@@ -779,14 +1130,30 @@ export class ActiveCallSession {
         if (!this.voiceAlreadyStopped) {
           appendTimeline(this.inst, 'cli', '挂断结束实时语音', '/voice stop');
           await sendLine(this.inst.term, '/voice stop');
-          await sleep(900);
+          await sleep(700);
         } else {
-          await sleep(400);
+          await sleep(300);
         }
 
-        const compactedAsr = compactAsrPartials(this.rawAsrSnippets);
-        const asrFallback =
-          compactedAsr.length > 0 ? JSON.stringify(compactedAsr.slice(-8)) : '[]';
+        // Wait briefly for agy to flush voice_chats/<convId>.json and inject <voice_call_context>
+        const convIdBeforeArchive = this.getConversationId();
+        let preArchiveChats: VoiceChatSession[] = [];
+        if (convIdBeforeArchive) {
+          const settleStart = Date.now();
+          while (Date.now() - settleStart < 2000 && !this.inst.exited) {
+            preArchiveChats = readVoiceChatSessions(convIdBeforeArchive);
+            const latestChat = preArchiveChats[preArchiveChats.length - 1];
+            if (latestChat?.stoppedAt) {
+              break;
+            }
+            await sleep(150);
+          }
+        }
+
+        const asrFallback = formatVoiceChatForArchiveFallback(
+          preArchiveChats,
+          this.rawAsrSnippets
+        );
 
         const archivePrompt = renderPromptTemplate(this.cfg.archivePromptTemplate, {
           caller: this.callerDisplay,
@@ -803,9 +1170,12 @@ export class ActiveCallSession {
           '挂断归档轮（你→Gemini 结构化归档 Prompt）',
           archivePrompt
         );
+        const logOffsetBeforeArchive = safeReadUtf8(this.inst.logPath).length;
         await sendLine(this.inst.term, archivePrompt);
 
         const archiveStart = Date.now();
+        let errorDetectedAt = 0;
+
         while (Date.now() - archiveStart < 35000) {
           if (fs.existsSync(jsonAbsPath)) {
             const content = fs.readFileSync(jsonAbsPath, 'utf8').trim();
@@ -828,6 +1198,21 @@ export class ActiveCallSession {
                   jsonRelPath
                 );
                 await this.gracefulExit();
+
+                const finalConvId = this.getConversationId();
+                const finalVoiceChats = finalConvId ? readVoiceChatSessions(finalConvId) : [];
+                const { transcript: voiceTranscript, callerUtterances } =
+                  extractTranscriptFromVoiceChat(finalVoiceChats, this.cfg.greetingText);
+                const parsedTranscript = Array.isArray(parsed.transcript) ? parsed.transcript : [];
+                const effectiveTranscript =
+                  parsedTranscript.length <= 1 && voiceTranscript.length > 1
+                    ? voiceTranscript
+                    : parsedTranscript;
+                const effectiveAsr =
+                  callerUtterances.length > 0
+                    ? callerUtterances
+                    : compactAsrPartials(this.rawAsrSnippets);
+
                 return {
                   id: this.callId,
                   createdAt,
@@ -846,9 +1231,9 @@ export class ActiveCallSession {
                   callerContact: parsed.callerContact || '',
                   wechatGuided: Boolean(parsed.wechatGuided),
                   greetingText: this.cfg.greetingText,
-                  transcript: Array.isArray(parsed.transcript) ? parsed.transcript : [],
-                  rawAsrSnippets: compactAsrPartials(this.rawAsrSnippets),
-                  emailStatus: this.cfg.smtp.enabled ? 'pending' : 'skipped',
+                  transcript: effectiveTranscript,
+                  rawAsrSnippets: effectiveAsr,
+                  emailStatus,
                   emailError: '',
                 };
               } catch {
@@ -856,53 +1241,82 @@ export class ActiveCallSession {
               }
             }
           }
+
+          const execErr = detectExecutorErrorInLog(
+            safeReadUtf8(this.inst.logPath),
+            logOffsetBeforeArchive
+          );
+          if (execErr) {
+            if (!errorDetectedAt) {
+              errorDetectedAt = Date.now();
+              archiveFailureReason = execErr;
+            }
+            if (Date.now() - errorDetectedAt >= 800) {
+              appendTimeline(
+                this.inst,
+                'voice_event',
+                'AI 归档请求失败，立即切换语音记录兜底归档',
+                execErr
+              );
+              break;
+            }
+          }
+
           if (this.inst.exited) {
             break;
           }
-          await sleep(300);
+          await sleep(250);
         }
       }
     } finally {
       await this.gracefulExit();
     }
 
-    const finalAsr = compactAsrPartials(this.rawAsrSnippets);
-    const lastAsrSummary =
-      finalAsr.length > 0
-        ? finalAsr[finalAsr.length - 1]
-        : '对方未发言或通话极短即挂断';
-
-    const fallbackTranscript: TranscriptTurn[] = [
-      { speaker: 'assistant', text: `（预播开场白）${this.cfg.greetingText}` },
-    ];
-    if (finalAsr.length > 0) {
-      fallbackTranscript.push({
-        speaker: 'caller',
-        text: finalAsr.join('\n'),
-      });
-    }
-
-    return {
-      id: this.callId,
+    const finalConvId = this.getConversationId();
+    const finalVoiceChats = finalConvId ? readVoiceChatSessions(finalConvId) : [];
+    const fallbackRecord = buildFallbackCallRecord({
+      callId: this.callId,
       createdAt,
       durationSec,
       callerDisplay: this.callerDisplay,
-      callerName: '未知',
-      identity: '未知',
-      urgency: 'low',
-      summary: `（兜底归档）${lastAsrSummary.slice(0, 60)}`,
-      details:
-        finalAsr.length > 0
-          ? `AI 结构化归档超时，已自动保存合并后的语音识别记录：\n${finalAsr.join('\n')}`
-          : '电话接通后未捕获到有效语音即挂断。',
-      callerContact: '',
-      wechatGuided: false,
       greetingText: this.cfg.greetingText,
-      transcript: fallbackTranscript,
-      rawAsrSnippets: finalAsr,
-      emailStatus: this.cfg.smtp.enabled ? 'pending' : 'skipped',
-      emailError: '',
-    };
+      rawAsrSnippets: this.rawAsrSnippets,
+      voiceChats: finalVoiceChats,
+      failureReason: archiveFailureReason || undefined,
+      emailStatus,
+    });
+
+    // Best-effort write of fallback JSON artifact so call_logs/ stays consistent with SQLite
+    try {
+      if (!fs.existsSync(jsonAbsPath)) {
+        fs.mkdirSync(path.dirname(jsonAbsPath), { recursive: true });
+        fs.writeFileSync(
+          jsonAbsPath,
+          JSON.stringify(
+            {
+              callId: fallbackRecord.id,
+              timestamp: fallbackRecord.createdAt,
+              callerDisplay: fallbackRecord.callerDisplay,
+              callerName: fallbackRecord.callerName,
+              identity: fallbackRecord.identity,
+              urgency: fallbackRecord.urgency,
+              summary: fallbackRecord.summary,
+              details: fallbackRecord.details,
+              callerContact: fallbackRecord.callerContact,
+              wechatGuided: fallbackRecord.wechatGuided,
+              transcript: fallbackRecord.transcript,
+            },
+            null,
+            2
+          ) + '\n',
+          'utf8'
+        );
+      }
+    } catch {
+      // ignore fallback JSON write failure
+    }
+
+    return fallbackRecord;
   }
 
   private async gracefulExit(): Promise<void> {

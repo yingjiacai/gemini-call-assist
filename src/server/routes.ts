@@ -237,13 +237,23 @@ export function createRequestHandler(deps: {
       if (pathname === '/api/status' && method === 'GET') {
         const cfg = configStore.get();
         const baker = callManager.getBaker();
+        const audioEngine = callManager.getAudioEngine();
         const refresh = urlObj.searchParams.get('refresh') === '1';
+        let audioDevices = audioEngine.getCachedInventory();
+        if (refresh || !audioDevices) {
+          try {
+            audioDevices = await audioEngine.refreshDevices(refresh);
+          } catch {
+            // fallback to cached
+          }
+        }
         sendJson(res, 200, {
           snapshot: callManager.getSnapshot(),
           config: maskConfigForClient(cfg),
           models: baker.listAvailableModels(refresh),
           voicePersonas: VOICE_PERSONAS,
           playbackDevices: baker.listPlaybackDevices(refresh),
+          audioDevices,
           defaults: {
             workspaceAgentsMd: DEFAULT_WORKSPACE_AGENTS_MD,
             greetingText: DEFAULT_GREETING_TEXT,
@@ -251,6 +261,64 @@ export function createRequestHandler(deps: {
             preCallPromptTemplate: DEFAULT_PRE_CALL_PROMPT,
             archivePromptTemplate: DEFAULT_ARCHIVE_PROMPT,
           },
+        });
+        return;
+      }
+
+      if (pathname === '/api/audio/devices' && method === 'GET') {
+        const refresh = urlObj.searchParams.get('refresh') === '1';
+        const audioEngine = callManager.getAudioEngine();
+        const inventory = await audioEngine.refreshDevices(refresh);
+        sendJson(res, 200, {
+          inventory,
+          snapshot: callManager.getSnapshot(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/audio/monitor' && method === 'POST') {
+        const body = await readJsonBody<{
+          enabled?: boolean;
+          volume?: number;
+          includeCaller?: boolean;
+          includeAi?: boolean;
+        }>(req);
+        const audioEngine = callManager.getAudioEngine();
+        const monitor = await audioEngine.setMonitor(body);
+        const cur = configStore.get();
+        const updated = configStore.update({
+          audioRouting: {
+            ...cur.audioRouting,
+            monitorEnabled: monitor.enabled,
+            monitorVolume: monitor.volume,
+            monitorIncludeCaller: monitor.includeCaller,
+            monitorIncludeAi: monitor.includeAi,
+          },
+        });
+        sendJson(res, 200, {
+          monitor,
+          config: maskConfigForClient(updated),
+          snapshot: callManager.getSnapshot(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/audio/self-test' && method === 'POST') {
+        const body = await readJsonBody<{ channel?: 'uplink' | 'downlink' }>(req);
+        const channel = body.channel === 'downlink' ? 'downlink' : 'uplink';
+        const result = await callManager.getAudioEngine().runSelfTest(channel);
+        sendJson(res, 200, {
+          result,
+          snapshot: callManager.getSnapshot(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/audio/restore-defaults' && method === 'POST') {
+        const restored = await callManager.getAudioEngine().restoreDefaults();
+        sendJson(res, 200, {
+          restored,
+          snapshot: callManager.getSnapshot(),
         });
         return;
       }

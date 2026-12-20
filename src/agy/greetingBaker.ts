@@ -25,6 +25,7 @@ import {
   type ModelOption,
   type VoicePersona,
 } from '../config/schema.ts';
+import type { AudioEngineController } from '../audio/audioEngineController.ts';
 
 export interface GreetingStatus {
   exists: boolean;
@@ -160,15 +161,26 @@ export class GreetingBaker {
   private readonly repoRoot: string;
   private readonly runtimeDir: string;
   private readonly workspaceDir: string;
+  private audioEngine: AudioEngineController | null = null;
   private baking = false;
   private bakeStage = '';
   private cachedModels: ModelOption[] | null = null;
   private cachedPlaybackDevices: { devices: string[]; fetchedAt: number } | null = null;
 
-  constructor(repoRoot: string, runtimeDir: string, workspaceDir: string) {
+  constructor(
+    repoRoot: string,
+    runtimeDir: string,
+    workspaceDir: string,
+    audioEngine?: AudioEngineController
+  ) {
     this.repoRoot = repoRoot;
     this.runtimeDir = runtimeDir;
     this.workspaceDir = workspaceDir;
+    this.audioEngine = audioEngine ?? null;
+  }
+
+  public setAudioEngine(engine: AudioEngineController): void {
+    this.audioEngine = engine;
   }
 
   public isBaking(): boolean {
@@ -433,6 +445,7 @@ export class GreetingBaker {
         trimStartSec: 0,
         trimEndSec: rawDur,
       });
+      void this.audioEngine?.reloadGreeting(wavPath).catch(() => {});
       return this.getStatus(cfg);
     }
 
@@ -462,6 +475,7 @@ export class GreetingBaker {
       trimStartSec: startSec,
       trimEndSec: endSec,
     });
+    void this.audioEngine?.reloadGreeting(wavPath).catch(() => {});
     return this.getStatus(cfg);
   }
 
@@ -663,6 +677,11 @@ export class GreetingBaker {
         throw new Error('Gemini Live 语音通道握手超时，请重试');
       }
 
+      // Auto-bind temporary agy.exe render output to Silent Sink so baking stays silent in the room
+      void this.audioEngine
+        ?.bindAgyProcess(term.pid, { silentOnly: true, retries: 3, retryDelayMs: 180 })
+        .catch(() => {});
+
       // Immediately mute microphone via /voice mute so ambient audio never enters ROLE_USER
       await sendLine(term, '/voice mute');
       await sleep(250);
@@ -763,6 +782,7 @@ export class GreetingBaker {
 
       this.baking = false;
       this.bakeStage = '';
+      void this.audioEngine?.reloadGreeting(outWavPath).catch(() => {});
       onProgress?.({ baking: false, stage: '录制完成' });
       return this.getStatus(params);
     } catch (err) {
@@ -798,6 +818,10 @@ export class GreetingBaker {
   }
 
   public listPlaybackDevices(forceRefresh = false): string[] {
+    const cachedInv = !forceRefresh ? this.audioEngine?.getCachedInventory() : null;
+    if (cachedInv && cachedInv.render.length > 0) {
+      return cachedInv.render.map((d) => d.name);
+    }
     if (
       !forceRefresh &&
       this.cachedPlaybackDevices &&
@@ -812,7 +836,7 @@ export class GreetingBaker {
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter((l) => l.startsWith('['))
-        .map((l) => l.replace(/^\[\d+\]\s*/, '').trim());
+        .map((l) => l.replace(/^\[\d+\]\s*/, '').replace(/\s+\[DEFAULT\]$/, '').trim());
       this.cachedPlaybackDevices = { devices, fetchedAt: Date.now() };
       return devices;
     } catch {
@@ -821,6 +845,10 @@ export class GreetingBaker {
   }
 
   public listCaptureDevices(): string[] {
+    const cachedInv = this.audioEngine?.getCachedInventory();
+    if (cachedInv && cachedInv.capture.length > 0) {
+      return cachedInv.capture.map((d) => d.name);
+    }
     try {
       const exe = ensureAudioBridgeExe(this.repoRoot);
       const out = execFileSync(exe, ['list-capture-devices'], { encoding: 'utf8', timeout: 5000 });
@@ -828,7 +856,7 @@ export class GreetingBaker {
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter((l) => l.startsWith('['))
-        .map((l) => l.replace(/^\[\d+\]\s*/, '').trim());
+        .map((l) => l.replace(/^\[\d+\]\s*/, '').replace(/\s+\[DEFAULT\]$/, '').trim());
     } catch {
       return [];
     }

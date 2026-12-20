@@ -42,6 +42,27 @@ export const FALLBACK_MODELS: ModelOption[] = [
   { id: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)' },
 ];
 
+export type AudioTakeoverPolicy = 'on_call' | 'when_armed' | 'manual';
+export type DownlinkSourceMode = 'direct_virtual' | 'process_loopback' | 'endpoint_loopback';
+
+export interface AudioRoutingConfig {
+  enabled: boolean;
+  takeoverPolicy: AudioTakeoverPolicy;
+  autoBindAgy: boolean;
+  downlinkSourceMode: DownlinkSourceMode;
+  silentSinkId: string;
+  aiMicRenderId: string;
+  aiMicCaptureId: string;
+  phoneMicRenderId: string;
+  phoneMicCaptureId: string;
+  monitorRenderId: string;
+  simCaptureId: string;
+  monitorEnabled: boolean;
+  monitorVolume: number;
+  monitorIncludeCaller: boolean;
+  monitorIncludeAi: boolean;
+}
+
 export interface AppConfig {
   model: string;
   voicePersona: VoicePersona;
@@ -55,6 +76,7 @@ export interface AppConfig {
   archivePromptTemplate: string;
   maxCallDurationSeconds: number;
   virtualOutputDevice: string;
+  audioRouting: AudioRoutingConfig;
   phoneLinkEnabled: boolean;
   autoAnswerDelaySeconds: number;
   smtp: SmtpConfig;
@@ -101,6 +123,24 @@ export const DEFAULT_ARCHIVE_PROMPT = `通话已挂断（来电显示：{{caller
 }
 写完文件后仅回复：ARCHIVE_DONE: {{jsonPath}}`;
 
+export const DEFAULT_AUDIO_ROUTING: AudioRoutingConfig = {
+  enabled: true,
+  takeoverPolicy: 'on_call',
+  autoBindAgy: true,
+  downlinkSourceMode: 'direct_virtual',
+  silentSinkId: '',
+  aiMicRenderId: '',
+  aiMicCaptureId: '',
+  phoneMicRenderId: '',
+  phoneMicCaptureId: '',
+  monitorRenderId: '',
+  simCaptureId: '',
+  monitorEnabled: false,
+  monitorVolume: 0.8,
+  monitorIncludeCaller: true,
+  monitorIncludeAi: true,
+};
+
 export const DEFAULT_CONFIG: AppConfig = {
   model: 'gemini-4-neon-low',
   voicePersona: 'Fola',
@@ -114,6 +154,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   archivePromptTemplate: DEFAULT_ARCHIVE_PROMPT,
   maxCallDurationSeconds: 180,
   virtualOutputDevice: '',
+  audioRouting: DEFAULT_AUDIO_ROUTING,
   phoneLinkEnabled: true,
   autoAnswerDelaySeconds: 2,
   smtp: {
@@ -134,6 +175,58 @@ export function renderPromptTemplate(
   return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => {
     return Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : `{{${key}}}`;
   });
+}
+
+export function sanitizeAudioRouting(
+  raw: Partial<AudioRoutingConfig> | undefined,
+  existing?: AudioRoutingConfig
+): AudioRoutingConfig {
+  const base = existing ?? DEFAULT_AUDIO_ROUTING;
+  const r = raw ?? {};
+  const takeoverPolicy: AudioTakeoverPolicy =
+    r.takeoverPolicy === 'on_call' ||
+    r.takeoverPolicy === 'when_armed' ||
+    r.takeoverPolicy === 'manual'
+      ? r.takeoverPolicy
+      : base.takeoverPolicy;
+  const downlinkSourceMode: DownlinkSourceMode =
+    r.downlinkSourceMode === 'direct_virtual' ||
+    r.downlinkSourceMode === 'process_loopback' ||
+    r.downlinkSourceMode === 'endpoint_loopback'
+      ? r.downlinkSourceMode
+      : base.downlinkSourceMode;
+  const volRaw =
+    typeof r.monitorVolume === 'number'
+      ? r.monitorVolume
+      : Number(r.monitorVolume ?? base.monitorVolume);
+  const monitorVolume = Number.isFinite(volRaw)
+    ? Math.min(1.5, Math.max(0, Number(volRaw.toFixed(2))))
+    : base.monitorVolume;
+
+  const cleanStr = (v: unknown, fallback: string): string =>
+    typeof v === 'string' ? v.trim() : fallback;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : base.enabled,
+    takeoverPolicy,
+    autoBindAgy: typeof r.autoBindAgy === 'boolean' ? r.autoBindAgy : base.autoBindAgy,
+    downlinkSourceMode,
+    silentSinkId: cleanStr(r.silentSinkId, base.silentSinkId),
+    aiMicRenderId: cleanStr(r.aiMicRenderId, base.aiMicRenderId),
+    aiMicCaptureId: cleanStr(r.aiMicCaptureId, base.aiMicCaptureId),
+    phoneMicRenderId: cleanStr(r.phoneMicRenderId, base.phoneMicRenderId),
+    phoneMicCaptureId: cleanStr(r.phoneMicCaptureId, base.phoneMicCaptureId),
+    monitorRenderId: cleanStr(r.monitorRenderId, base.monitorRenderId),
+    simCaptureId: cleanStr(r.simCaptureId, base.simCaptureId),
+    monitorEnabled: typeof r.monitorEnabled === 'boolean' ? r.monitorEnabled : base.monitorEnabled,
+    monitorVolume,
+    monitorIncludeCaller:
+      typeof r.monitorIncludeCaller === 'boolean'
+        ? r.monitorIncludeCaller
+        : base.monitorIncludeCaller,
+    monitorIncludeAi:
+      typeof r.monitorIncludeAi === 'boolean' ? r.monitorIncludeAi : base.monitorIncludeAi,
+  };
 }
 
 export function sanitizeConfig(raw: Partial<AppConfig>, existing?: AppConfig): AppConfig {
@@ -220,6 +313,7 @@ export function sanitizeConfig(raw: Partial<AppConfig>, existing?: AppConfig): A
       typeof raw.virtualOutputDevice === 'string'
         ? raw.virtualOutputDevice.trim()
         : base.virtualOutputDevice,
+    audioRouting: sanitizeAudioRouting(raw.audioRouting, base.audioRouting),
     phoneLinkEnabled:
       typeof raw.phoneLinkEnabled === 'boolean' ? raw.phoneLinkEnabled : base.phoneLinkEnabled,
     autoAnswerDelaySeconds,

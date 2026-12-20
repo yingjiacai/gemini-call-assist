@@ -19,6 +19,7 @@ let previewPlayheadSec = -1;
 
 // Raw disk context cache
 let recentRawContexts = [];
+let latestAudioInventory = null;
 
 const PERSONA_NOTES = {
   Fola: 'Fola（官方默认 · 温和自然）',
@@ -523,6 +524,10 @@ function renderSnapshot(snap) {
     $('phoneLinkBadge').textContent = `Phone Link：${plIcon} ${pl.detail || pl.state}`;
   }
 
+  if (snap.audioEngine) {
+    renderAudioEngineStatus(snap.audioEngine);
+  }
+
   const activeTimeline = snap.activeCall ? snap.activeCall.timeline : snap.warmPool.timeline;
   renderTimeline(activeTimeline);
 
@@ -681,7 +686,7 @@ function populateForm(data) {
 
   const devSel = $('outputDeviceSelect');
   const savedDev = cfg.virtualOutputDevice || '';
-  devSel.innerHTML = '<option value="">跟随系统默认扬声器（本机直接试听测试）</option>';
+  devSel.innerHTML = '<option value="">跟随系统默认扬声器</option>';
   for (const dev of playbackDevices) {
     const opt = document.createElement('option');
     opt.value = dev;
@@ -695,6 +700,11 @@ function populateForm(data) {
     devSel.appendChild(opt);
   }
   devSel.value = savedDev;
+
+  if (data.audioDevices) {
+    latestAudioInventory = data.audioDevices;
+  }
+  populateAudioRoutingForm(cfg.audioRouting || {}, latestAudioInventory);
 
   $('smtpEnabledInput').checked = Boolean(cfg.smtp?.enabled);
   $('smtpHostInput').value = cfg.smtp?.host || '';
@@ -842,6 +852,8 @@ function connectWebSocket() {
       const { event, payload } = JSON.parse(ev.data);
       if (event === 'status') {
         renderSnapshot(payload);
+      } else if (event === 'audio_levels') {
+        updateAudioLevelBars(payload);
       } else if (event === 'bake_progress' && payload.error) {
         showToast(`录制失败：${payload.error}`, true);
       } else if (event === 'call_archived' || event === 'call_updated') {
@@ -1194,32 +1206,242 @@ $('saveAllScriptBtn').addEventListener('click', async () => {
   }
 });
 
+function populateEndpointSelect(selectEl, devices, selectedId, autoLabel) {
+  selectEl.innerHTML = '';
+  const autoOpt = document.createElement('option');
+  autoOpt.value = '';
+  autoOpt.textContent = autoLabel;
+  selectEl.appendChild(autoOpt);
+
+  const ids = new Set();
+  for (const d of devices || []) {
+    ids.add(d.id);
+    const opt = document.createElement('option');
+    opt.value = d.id;
+    const tags = [];
+    if (d.isCallAssist) tags.push('自研驱动');
+    else if (d.isVirtual) tags.push('虚拟');
+    if (d.isBluetooth) tags.push('蓝牙');
+    if (d.isDefault) tags.push('当前默认');
+    opt.textContent = tags.length > 0 ? `${d.name} [${tags.join('·')}]` : d.name;
+    selectEl.appendChild(opt);
+  }
+
+  if (selectedId && !ids.has(selectedId)) {
+    const opt = document.createElement('option');
+    opt.value = selectedId;
+    opt.textContent = `${selectedId} (已保存/当前离线)`;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = selectedId || '';
+}
+
+function populateAudioRoutingForm(ar, inv) {
+  $('audioEngineEnabledInput').checked = ar.enabled !== false;
+  $('autoBindAgyInput').checked = ar.autoBindAgy !== false;
+  $('takeoverPolicySelect').value = ar.takeoverPolicy || 'on_call';
+  $('downlinkSourceSelect').value = ar.downlinkSourceMode || 'process_loopback';
+  $('monitorEnabledInput').checked = Boolean(ar.monitorEnabled);
+  const vol = typeof ar.monitorVolume === 'number' ? ar.monitorVolume : 0.8;
+  $('monitorVolumeInput').value = String(vol);
+  $('monitorVolLabel').textContent = `${Math.round(vol * 100)}%`;
+  $('monitorIncludeCallerInput').checked = ar.monitorIncludeCaller !== false;
+  $('monitorIncludeAiInput').checked = ar.monitorIncludeAi !== false;
+
+  const renders = inv?.render || [];
+  const captures = inv?.capture || [];
+  populateEndpointSelect($('silentSinkSelect'), renders, ar.silentSinkId, '自动选择静音虚拟接收端');
+  populateEndpointSelect($('monitorRenderSelect'), renders, ar.monitorRenderId, '自动使用当前物理音箱');
+  populateEndpointSelect($('aiMicRenderSelect'), renders, ar.aiMicRenderId, '自动选择 AI 虚拟麦写入端');
+  populateEndpointSelect($('aiMicCaptureSelect'), captures, ar.aiMicCaptureId, '自动选择 AI 虚拟麦采集端');
+  populateEndpointSelect($('phoneMicRenderSelect'), renders, ar.phoneMicRenderId, '自动选择电话虚拟麦写入端');
+  populateEndpointSelect($('phoneMicCaptureSelect'), captures, ar.phoneMicCaptureId, '自动选择电话虚拟麦采集端');
+  populateEndpointSelect($('simCaptureSelect'), captures, ar.simCaptureId, '自动使用当前物理麦克风');
+}
+
+function renderAudioEngineStatus(ae) {
+  const icon =
+    ae.state === 'routing'
+      ? '🔊'
+      : ae.state === 'ready'
+        ? '🟢'
+        : ae.state === 'starting'
+          ? '⏳'
+          : '⚠️';
+  const takeoverTag = ae.defaultsTakenOver ? ' · 已接管默认声卡' : '';
+  $('audioEngineBadge').textContent = `内置音频引擎：${icon} ${ae.state === 'routing' ? (ae.activeRouteMode === 'phone' ? '真机路由中' : '模拟路由中') : ae.state === 'ready' ? '就绪' : ae.state}${takeoverTag}`;
+
+  const monBtn = $('liveMonitorBtn');
+  if (monBtn) {
+    monBtn.textContent = ae.monitorEnabled ? '🔊 旁听：开' : '🔊 旁听：关';
+  }
+
+  const box = $('audioEngineSummaryBox');
+  if (box) {
+    const driverText = ae.recommended?.driverSummary || '正在扫描声卡...';
+    const greetText = ae.greetingLoaded
+      ? `✅ 已常驻内存 (${ae.greetingDurationSec}s，0ms 瞬发)`
+      : '未加载（需先录制开场白）';
+    const takeoverText = ae.defaultsTakenOver
+      ? `🔒 已接管（原设备：${escapeHtml(ae.savedDefaults?.renderName || '未知')} / ${escapeHtml(ae.savedDefaults?.captureName || '未知')}，挂断或退出自动还原）`
+      : '🟢 未接管（日常音箱/麦克风完全不受影响）';
+    const bindText = ae.agyBoundPid
+      ? ae.agyBindOk
+        ? `✅ 已自动绑定 PID ${ae.agyBoundPid}`
+        : `⏳ PID ${ae.agyBoundPid} (${escapeHtml(ae.agyBindDetail)})`
+      : '待 agy 启动时自动绑定';
+    const routeLine = ae.activeRouteSummary
+      ? `<div><strong>当前活跃链路：</strong>${escapeHtml(ae.activeRouteSummary)}</div>`
+      : '';
+    box.innerHTML = `
+      <div><strong>驱动状态：</strong>${escapeHtml(driverText)} · <code>BTAGService PID=${ae.btagPid || '-'}</code></div>
+      <div><strong>默认声卡托管：</strong>${takeoverText}</div>
+      <div><strong>开场白内存缓冲：</strong>${greetText} · <strong>agy 进程绑定：</strong>${bindText}</div>
+      ${routeLine}
+    `;
+  }
+
+  if (ae.lastSelfTest) {
+    const stBox = $('audioSelfTestResult');
+    stBox.classList.remove('hidden');
+    stBox.className = `audio-selftest-box ${ae.lastSelfTest.passed ? 'audio-selftest-pass' : 'audio-selftest-fail'}`;
+    stBox.textContent = `${ae.lastSelfTest.passed ? '✅' : '⚠️'} [${ae.lastSelfTest.channel === 'uplink' ? '上行通道' : '下行通道'}] ${ae.lastSelfTest.detail}`;
+  }
+}
+
+function updateAudioLevelBars(levels) {
+  const downPct = Math.min(100, Math.round(Math.sqrt(Math.max(0, levels.downlinkRms || 0)) * 180));
+  const upPct = Math.min(100, Math.round(Math.sqrt(Math.max(0, levels.uplinkRms || 0)) * 180));
+  const dBar = $('vuDownlinkBar');
+  const uBar = $('vuUplinkBar');
+  if (dBar) dBar.style.width = `${downPct}%`;
+  if (uBar) uBar.style.width = `${upPct}%`;
+}
+
+function collectAudioRoutingForm() {
+  return {
+    enabled: $('audioEngineEnabledInput').checked,
+    takeoverPolicy: $('takeoverPolicySelect').value,
+    autoBindAgy: $('autoBindAgyInput').checked,
+    downlinkSourceMode: $('downlinkSourceSelect').value,
+    silentSinkId: $('silentSinkSelect').value,
+    aiMicRenderId: $('aiMicRenderSelect').value,
+    aiMicCaptureId: $('aiMicCaptureSelect').value,
+    phoneMicRenderId: $('phoneMicRenderSelect').value,
+    phoneMicCaptureId: $('phoneMicCaptureSelect').value,
+    monitorRenderId: $('monitorRenderSelect').value,
+    simCaptureId: $('simCaptureSelect').value,
+    monitorEnabled: $('monitorEnabledInput').checked,
+    monitorVolume: Number($('monitorVolumeInput').value) || 0.8,
+    monitorIncludeCaller: $('monitorIncludeCallerInput').checked,
+    monitorIncludeAi: $('monitorIncludeAiInput').checked,
+  };
+}
+
+$('monitorVolumeInput').addEventListener('input', () => {
+  const v = Number($('monitorVolumeInput').value) || 0;
+  $('monitorVolLabel').textContent = `${Math.round(v * 100)}%`;
+});
+
+['monitorEnabledInput', 'monitorVolumeInput', 'monitorIncludeCallerInput', 'monitorIncludeAiInput'].forEach((id) => {
+  $(id).addEventListener('change', async () => {
+    try {
+      const res = await api('/api/audio/monitor', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: $('monitorEnabledInput').checked,
+          volume: Number($('monitorVolumeInput').value) || 0.8,
+          includeCaller: $('monitorIncludeCallerInput').checked,
+          includeAi: $('monitorIncludeAiInput').checked,
+        }),
+      });
+      if (res.snapshot) renderSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(`更新旁听设置失败：${err.message}`, true);
+    }
+  });
+});
+
+$('liveMonitorBtn').addEventListener('click', async () => {
+  const next = !Boolean(currentSnapshot?.audioEngine?.monitorEnabled);
+  try {
+    const res = await api('/api/audio/monitor', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: next }),
+    });
+    $('monitorEnabledInput').checked = next;
+    if (res.snapshot) renderSnapshot(res.snapshot);
+    showToast(next ? '🔊 已开启物理音箱实时旁听' : '🔇 已关闭旁听');
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
 $('refreshDevicesBtn').addEventListener('click', async () => {
   try {
     $('refreshDevicesBtn').disabled = true;
-    const data = await api('/api/status?refresh=1');
+    const data = await api('/api/audio/devices?refresh=1');
+    latestAudioInventory = data.inventory;
+    populateAudioRoutingForm(collectAudioRoutingForm(), latestAudioInventory);
+    if (data.snapshot) renderSnapshot(data.snapshot);
     const devSel = $('outputDeviceSelect');
-    const currentSelected = devSel.value;
-    const playbackDevices = data.playbackDevices || [];
-    devSel.innerHTML = '<option value="">跟随系统默认扬声器（本机直接试听测试）</option>';
-    for (const dev of playbackDevices) {
+    const curLegacy = devSel.value;
+    const names = (latestAudioInventory?.render || []).map((d) => d.name);
+    devSel.innerHTML = '<option value="">跟随系统默认扬声器</option>';
+    for (const name of names) {
       const opt = document.createElement('option');
-      opt.value = dev;
-      opt.textContent = dev;
+      opt.value = name;
+      opt.textContent = name;
       devSel.appendChild(opt);
     }
-    if (currentSelected && !playbackDevices.includes(currentSelected)) {
-      const opt = document.createElement('option');
-      opt.value = currentSelected;
-      opt.textContent = `${currentSelected} (已保存)`;
-      devSel.appendChild(opt);
-    }
-    devSel.value = currentSelected;
-    showToast(`🔄 已刷新声卡列表（检测到 ${playbackDevices.length} 个播放设备）`);
+    devSel.value = curLegacy;
+    showToast(
+      `🔄 已刷新 WASAPI 声卡列表（播放 ${latestAudioInventory?.render?.length || 0} 个 · 录制 ${latestAudioInventory?.capture?.length || 0} 个）`
+    );
   } catch (err) {
     showToast(`刷新声卡失败：${err.message}`, true);
   } finally {
     $('refreshDevicesBtn').disabled = false;
+  }
+});
+
+async function triggerAudioSelfTest(channel) {
+  try {
+    $('selfTestUplinkBtn').disabled = true;
+    $('selfTestDownlinkBtn').disabled = true;
+    showToast(`🧪 正在注入 440Hz 测试音验证${channel === 'uplink' ? '上行' : '下行'}虚拟通道...`);
+    const res = await api('/api/audio/self-test', {
+      method: 'POST',
+      body: JSON.stringify({ channel }),
+    });
+    if (res.snapshot) renderSnapshot(res.snapshot);
+    showToast(res.result.passed ? '✅ 环路自检通过！' : '⚠️ 环路未检测到回环信号', !res.result.passed);
+  } catch (err) {
+    showToast(`自检失败：${err.message}`, true);
+  } finally {
+    $('selfTestUplinkBtn').disabled = false;
+    $('selfTestDownlinkBtn').disabled = false;
+  }
+}
+
+$('selfTestUplinkBtn').addEventListener('click', () => {
+  void triggerAudioSelfTest('uplink');
+});
+
+$('selfTestDownlinkBtn').addEventListener('click', () => {
+  void triggerAudioSelfTest('downlink');
+});
+
+$('restoreDefaultsBtn').addEventListener('click', async () => {
+  try {
+    $('restoreDefaultsBtn').disabled = true;
+    const res = await api('/api/audio/restore-defaults', { method: 'POST' });
+    if (res.snapshot) renderSnapshot(res.snapshot);
+    showToast(res.restored ? '↺ 已恢复物理默认扬声器与麦克风' : '当前已是物理默认声卡，无需恢复');
+  } catch (err) {
+    showToast(`恢复失败：${err.message}`, true);
+  } finally {
+    $('restoreDefaultsBtn').disabled = false;
   }
 });
 
@@ -1232,10 +1454,11 @@ $('saveAudioBtn').addEventListener('click', async () => {
         autoAnswerDelaySeconds: Number($('autoAnswerDelayInput').value) || 2,
         maxCallDurationSeconds: Number($('maxDurationInput').value) || 180,
         virtualOutputDevice: $('outputDeviceSelect').value,
+        audioRouting: collectAudioRoutingForm(),
       }),
     });
     renderSnapshot(res.snapshot);
-    showToast('✅ Phone Link 与声卡设置已保存');
+    showToast('✅ 内置音频引擎与 Phone Link 设置已保存');
   } catch (err) {
     showToast(err.message, true);
   }

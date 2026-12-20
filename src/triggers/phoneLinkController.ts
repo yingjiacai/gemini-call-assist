@@ -31,6 +31,8 @@ export function parsePhoneLinkWatcherEvent(line: string): PhoneLinkWatcherEvent 
 
 export interface PhoneLinkControllerCallbacks {
   getSystemState: () => 'OFF' | 'ARMED' | 'IN_CALL' | 'SUMMARIZING';
+  onBeforeAnswerCall?: (callerDisplay: string) => Promise<void> | void;
+  onAnswerAborted?: () => Promise<void> | void;
   onCallAnswered: (callerDisplay: string) => Promise<void>;
   onRemoteCallEnded: () => Promise<void>;
   onStatusChanged: () => void;
@@ -319,8 +321,26 @@ export class PhoneLinkController {
             return;
           }
           this.pendingAnswerCaller = caller;
-          this.setStatus('answering', `正在点击 Accept on PC 接听「${caller}」...`);
-          this.sendCommand('accept');
+          this.setStatus('answering', `正在自动切入声卡并点击 Accept on PC 接听「${caller}」...`);
+          void Promise.resolve(this.callbacks.onBeforeAnswerCall?.(caller))
+            .catch((err: unknown) => {
+              console.warn(
+                '⚠️ [PhoneLink] 接听前自动切换声卡异常:',
+                err instanceof Error ? err.message : String(err)
+              );
+            })
+            .finally(() => {
+              if (
+                !this.enabled ||
+                this.callbacks.getSystemState() !== 'ARMED' ||
+                this.managingCurrentCall ||
+                this.pendingAnswerCaller !== caller
+              ) {
+                void this.callbacks.onAnswerAborted?.();
+                return;
+              }
+              this.sendCommand('accept');
+            });
         }, Math.round(delaySec * 1000));
         break;
       }
@@ -339,6 +359,7 @@ export class PhoneLinkController {
           console.warn(`⚠️ [PhoneLink] 自动点击接听失败: ${ev.error || '未知原因'}`);
           this.clearCallTracking();
           this.incomingCaller = '';
+          void this.callbacks.onAnswerAborted?.();
           this.setStatus('watching', `上次接听未命中（${ev.error || '弹窗已消失'}），继续监听`);
           return;
         }

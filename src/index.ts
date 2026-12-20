@@ -45,7 +45,10 @@ async function main(): Promise<void> {
     initialConfig: configStore.get(),
     callbacks: {
       getSystemState: () => callManager.getState(),
-      onCallAnswered: (callerDisplay) => callManager.startIncomingCall(callerDisplay, false),
+      onBeforeAnswerCall: (callerDisplay) => callManager.prepareForExternalCallAnswer(callerDisplay),
+      onAnswerAborted: () => callManager.abortExternalCallAnswer(),
+      onCallAnswered: (callerDisplay) =>
+        callManager.startIncomingCall(callerDisplay, false, 'phone'),
       onRemoteCallEnded: async () => {
         await callManager.hangupCurrentCall();
       },
